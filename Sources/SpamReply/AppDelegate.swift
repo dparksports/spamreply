@@ -13,7 +13,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var navButtons: [AppState.Section: NSButton] = [:]
     private var panes: [AppState.Section: NSViewController] = [:]
 
+    /// `@main` entry point. Plain `@main` on an NSApplicationDelegate subclass
+    /// starts the AppKit event loop but never *installs* the delegate, so
+    /// `applicationDidFinishLaunching` never fires and no window appears.
+    /// Wire it up explicitly instead.
+    static func main() {
+        let nsApp = NSApplication.shared
+        nsApp.setActivationPolicy(.regular)
+        let delegate = AppDelegate()
+        nsApp.delegate = delegate
+        log("launching")
+        nsApp.run()
+    }
+
+    nonisolated private static func log(_ message: String) {
+        FileHandle.standardError.write(Data("SpamReply: \(message)\n".utf8))
+    }
+
     func applicationDidFinishLaunching(_ aNotification: Notification) {
+        Self.log("applicationDidFinishLaunching")
         buildMenus()
         buildWindow()
         app.onChange = { [weak self] in self?.refreshUI() }
@@ -25,6 +43,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 await self?.app.processDue()
             }
         }
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        Self.log("window visible=\(window.isVisible)")
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
