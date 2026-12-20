@@ -95,6 +95,12 @@ public enum TemplateEngine {
             body += "\n\n---------- HTML body ----------\n"
             body += html
         }
+        // Keep the report within process-environment limits for the Mail bridge.
+        let cap = 64_000
+        if body.utf8.count > cap {
+            body = String(decoding: body.utf8.prefix(cap), as: UTF8.self)
+            body += "\n\n[Truncated by SpamReply for safe handling]"
+        }
         return (subject, body)
     }
 

@@ -9,22 +9,57 @@ public protocol OneClickPosting: Sendable {
 
 public enum OneClickError: LocalizedError, Sendable {
     case badStatus(Int)
+    case unsafeEndpoint(String)
 
     public var errorDescription: String? {
         switch self {
         case .badStatus(let status): return "One-click unsubscribe failed: server returned HTTP \(status)."
+        case .unsafeEndpoint(let reason): return "One-click unsubscribe blocked: \(reason)."
+        }
+    }
+}
+
+/// Cancels redirects to unsafe destinations and caps redirect depth.
+final class RedirectGuard: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private var count = 0
+    private let maxRedirects = 5
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        count += 1
+        if count > maxRedirects || NetworkSafety.validate(request.url) != nil {
+            completionHandler(nil) // abort the redirect
+        } else {
+            completionHandler(request)
         }
     }
 }
 
 public struct OneClickUnsubscriber: OneClickPosting {
     private let session: URLSession
+    private let redirectGuard = RedirectGuard()
 
-    public init(session: URLSession = .shared) {
-        self.session = session
+    /// Ephemeral, cookie-free session: spammer endpoints must never receive
+    /// ambient cookies, and we keep no cookie jar of our own.
+    public init() {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies = false
+        config.httpCookieAcceptPolicy = .never
+        config.timeoutIntervalForRequest = 20
+        config.timeoutIntervalForResource = 60
+        session = URLSession(configuration: config, delegate: redirectGuard, delegateQueue: nil)
     }
 
     public func post(oneClick url: URL, recipient: String?) async throws -> Int {
+        // The endpoint came from untrusted email content — validate hard.
+        if let issue = NetworkSafety.validate(url) {
+            throw OneClickError.unsafeEndpoint(issue.description)
+        }
         var request = URLRequest(url: url, timeoutInterval: 20)
         request.httpMethod = "POST"
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")

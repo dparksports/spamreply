@@ -3,9 +3,17 @@ import Foundation
 /// Top-level entry: raw pasted text (full headers, .eml content, or rendered text) → ParsedEmail.
 public enum EmailParser {
 
+    /// Refuses to churn on spam-bomb inputs: parsing proceeds on at most this
+    /// many UTF-8 bytes (headers — the analysis-critical part — are at the top).
+    public static let maxInputBytes = 2_000_000
+
     public static func parse(_ raw: String) -> ParsedEmail? {
-        let split = HeaderParser.split(raw)
-        guard split.hadHeaders else { return looseParse(raw) }
+        var input = raw
+        if input.utf8.count > maxInputBytes {
+            input = String(decoding: input.utf8.prefix(maxInputBytes), as: UTF8.self)
+        }
+        let split = HeaderParser.split(input)
+        guard split.hadHeaders else { return looseParse(input) }
         return fullParse(split)
     }
 

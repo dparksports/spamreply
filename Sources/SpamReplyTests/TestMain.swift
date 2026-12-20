@@ -36,6 +36,7 @@ struct TestMain {
         await runParserTests()
         await runRecipientExtractionTests()
         await runClassifierTests()
+        await runMalwareHardeningTests()
         await runTemplateStoreQueueTests()
 
         print("\n\(passedCount) checks passed, \(failureList.count) failed")

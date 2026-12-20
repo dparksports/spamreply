@@ -195,3 +195,83 @@ func runRecipientExtractionTests() async {
     checkEqual(ProfileAutoFill.suggestedRecipient(parsed: phish, current: "") ?? "",
                "jamie@example.com", "suggests recipient when profile empty")
 }
+
+func runMalwareHardeningTests() async {
+    suite("Malware hardening")
+
+    // MARK: One-click endpoint validation (SSRF / redirect guards)
+
+    func issue(_ urlString: String) -> String? {
+        NetworkSafety.validate(URL(string: urlString)).map(\.description)
+    }
+    check(NetworkSafety.validate(URL(string: "https://acmeoutdoor.com/u/1")) == nil, "https public endpoint allowed")
+    check(issue("http://acmeoutdoor.com/u/1") != nil, "http rejected")
+    check(issue("http://localhost:8080/admin") != nil, "localhost rejected")
+    check(issue("http://127.0.0.1/admin") != nil, "IPv4 loopback rejected")
+    check(issue("https://192.168.1.4/u") != nil, "RFC1918 192.168 rejected")
+    check(issue("https://10.9.8.7/u") != nil, "RFC1918 10.x rejected")
+    check(issue("https://172.16.5.5/u") != nil, "RFC1918 172.16 rejected")
+    check(issue("https://169.254.1.2/u") != nil, "link-local rejected")
+    check(issue("https://8.8.8.8/u") != nil, "public IP literal rejected")
+    check(issue("https://[::1]/u") != nil, "IPv6 loopback rejected")
+    check(issue("https://user:pass@acme.com/u") != nil, "embedded credentials rejected")
+    check(NetworkSafety.validate(nil) != nil, "nil URL rejected")
+
+    // Unsafe one-click endpoints are blocked before any network call.
+    let poster = OneClickUnsubscriber()
+    do {
+        _ = try await poster.post(oneClick: URL(string: "http://localhost:9/u")!, recipient: nil)
+        failureList.append("[Malware hardening] unsafe one-click endpoint was not blocked")
+    } catch let error as OneClickError {
+        if case .unsafeEndpoint = error {
+            passedCount += 1
+        } else {
+            failureList.append("[Malware hardening] wrong one-click error: \(error)")
+        }
+    } catch {
+        failureList.append("[Malware hardening] unexpected one-click error: \(error)")
+    }
+
+    // MARK: Attachments are never extracted or opened
+
+    let withAttachment = EmailParser.parse("""
+    From: trick@evil.example
+    Subject: Invoice
+    Message-ID: <a@evil.example>
+    MIME-Version: 1.0
+    Content-Type: multipart/mixed; boundary="MIX"
+
+    --MIX
+    Content-Type: text/html; charset=utf-8
+
+    <p>Please see the attached invoice.</p>
+
+    --MIX
+    Content-Type: application/octet-stream; name="invoice.exe"
+    Content-Disposition: attachment; filename="invoice.exe"
+
+    X-MALWARE-PAYLOAD-CONTENT
+
+    --MIX--
+    """)!
+    check(withAttachment.htmlBody?.contains("Please see the attached") == true, "real text part still decoded")
+    check(!withAttachment.textBody.contains("X-MALWARE-PAYLOAD"), "attachment payload never surfaces in text")
+    check(!(withAttachment.htmlBody ?? "").contains("X-MALWARE-PAYLOAD"), "attachment payload never surfaces in html")
+    check(!withAttachment.links.contains { $0.url.absoluteString.contains("X-MALWARE") }, "no links from attachments")
+
+    // MARK: Oversized inputs and reports are capped
+
+    let huge = "From: a@bc.de\nSubject: t\nMessage-ID: <h@bc.de>\n\n" + String(repeating: "x", count: 3_000_000)
+    let hugeParsed = EmailParser.parse(huge)
+    check(hugeParsed != nil, "oversized input parses via truncation")
+    checkEqual(hugeParsed?.fromAddress ?? "", "a@bc.de", "headers still analyzed in oversized input")
+
+    let big = ParsedEmail(
+        headerLines: [], fromName: nil, fromAddress: "x@y.z", replyTo: nil, returnPath: nil,
+        subject: "s", date: nil, textBody: String(repeating: "A", count: 200_000),
+        htmlBody: nil, links: [], unsubscribe: nil, hadFullHeaders: false, messageID: nil
+    )
+    let report = TemplateEngine.phishingReport(parsed: big, profile: Profile())
+    check(report.body.utf8.count <= 64_200, "phishing report capped near 64 KB")
+    check(report.body.hasSuffix("[Truncated by SpamReply for safe handling]"), "truncation note present")
+}

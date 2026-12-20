@@ -140,7 +140,16 @@ Assets/                     — generated brand assets (icon set, .icns, infogra
 
 Security notes: message content reaches the Mail bridge through **environment variables**,
 never interpolated into the AppleScript source, so attacker-controlled subjects can't
-inject script. The app needs no network except the RFC 8058 POSTs.
+inject script. The app has **no mailbox access** — no credentials, no read/search/delete
+capability, only compose + send via the macOS Automation grant. The malware posture:
+
+- **Attachments are never extracted or opened** — attachment MIME parts are skipped outright
+- **HTML is never rendered** (no WebKit); it's only string-scraped for links
+- The one outbound network action (RFC 8058 POST) is hardened: **HTTPS-only, public hosts
+  only** (no IP literals, localhost, or private ranges), no embedded credentials,
+  re-validated on every redirect (max 5), **cookie-free ephemeral session**
+- Pasted input is capped at 2 MB; phishing-report bodies at 64 KB
+- Spam content is never written to disk — history stores only sender/subject metadata
 
 ## Honest limitations
 

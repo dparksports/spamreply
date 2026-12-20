@@ -844,6 +844,12 @@ final class AboutPane: NSViewController {
         • Sending asks macOS to let this app control Mail (one system prompt).
         • The first queued reply asks for notification permission (45/90-day follow-ups).
 
+        Safety model
+        • This app never reads your mailbox: no credentials, compose + send only.
+        • Attachments are never extracted or opened; HTML is never rendered.
+        • One-click POSTs go only to HTTPS public hosts, cookie-free, validated on every redirect.
+        • Spam content is never written to disk.
+
         Honest limits
         • Plenty of spammers are not “businesses” under the CCPA, and some only honor requests through designated channels — the letters say so and ask for the channel. The one-click path is the legally sanctioned machine opt-out; the letters are the paper trail.
         """
