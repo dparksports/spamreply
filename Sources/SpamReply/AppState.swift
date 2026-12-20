@@ -129,12 +129,24 @@ final class AppState {
         parsed = p
         let a = Classifier.assess(p)
         assessment = a
+
+        // Auto-fill the consumer identifier from this message's recipient.
+        var note: String?
+        if let suggestion = ProfileAutoFill.suggestedRecipient(parsed: p, current: profile.email) {
+            let hadPrevious = !profile.email.trimmingCharacters(in: .whitespaces).isEmpty
+            profile.email = suggestion
+            note = hadPrevious
+                ? "Your address was updated to \(suggestion) — detected as this message's recipient (change any time under Profile…)."
+                : "Auto-filled your address from this message: \(suggestion)."
+            Task { await store.setProfile(profile) }
+        }
+
         plan = ActionPlanner.plan(parsed: p, assessment: a, profile: profile)
         showingAlternative = false
         if let action = plan {
             apply(action)
         }
-        statusMessage = nil
+        statusMessage = note
         notify()
     }
 

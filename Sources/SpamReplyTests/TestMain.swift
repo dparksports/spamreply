@@ -34,6 +34,7 @@ func checkEqual<T: Equatable>(_ actual: T, _ expected: T, _ label: String) {
 struct TestMain {
     static func main() async {
         await runParserTests()
+        await runRecipientExtractionTests()
         await runClassifierTests()
         await runTemplateStoreQueueTests()
 

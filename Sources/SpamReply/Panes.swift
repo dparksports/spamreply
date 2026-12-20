@@ -322,6 +322,9 @@ final class DraftPane: StackPane, RefreshablePane {
         } else if let addr = p.fromAddress {
             rows.append(("From", addr))
         }
+        if let recipient = p.recipientCandidates.first {
+            rows.append(("Sent to", recipient))
+        }
         if let reply = p.replyTo { rows.append(("Reply-To", reply)) }
         if let rp = p.returnPath { rows.append(("Return-Path", rp)) }
         if !p.subject.isEmpty { rows.append(("Subject", p.subject)) }

@@ -80,6 +80,9 @@ public struct ParsedEmail: Sendable {
     /// True when real RFC 5322 headers were found (vs. a loose, rendered-text-only paste).
     public let hadFullHeaders: Bool
     public let messageID: String?
+    /// Best-first guesses at the recipient's own address (the consumer
+    /// identifier for CCPA letters), after sender/role filtering.
+    public let recipientCandidates: [String]
 
     public init(
         headerLines: [HeaderLine],
@@ -94,7 +97,8 @@ public struct ParsedEmail: Sendable {
         links: [ExtractedLink],
         unsubscribe: UnsubscribeInfo?,
         hadFullHeaders: Bool,
-        messageID: String?
+        messageID: String?,
+        recipientCandidates: [String] = []
     ) {
         self.headerLines = headerLines
         self.fromName = fromName
@@ -109,6 +113,7 @@ public struct ParsedEmail: Sendable {
         self.unsubscribe = unsubscribe
         self.hadFullHeaders = hadFullHeaders
         self.messageID = messageID
+        self.recipientCandidates = recipientCandidates
     }
 
     public func header(_ name: String) -> String? {

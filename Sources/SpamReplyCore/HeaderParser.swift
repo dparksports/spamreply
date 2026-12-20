@@ -248,6 +248,37 @@ public enum HeaderParser {
         return nil
     }
 
+    // MARK: - Email discovery
+
+    public static let emailPattern = "[A-Za-z0-9._%+\\-]+@[A-Za-z0-9.\\-]+\\.[A-Za-z]{2,}"
+
+    public static func extractEmails(in text: String) -> [String] {
+        guard let regex = try? NSRegularExpression(pattern: emailPattern) else { return [] }
+        let ns = text as NSString
+        var out: [String] = []
+        regex.enumerateMatches(in: text, options: [], range: NSRange(location: 0, length: ns.length)) { m, _, _ in
+            guard let m else { return }
+            out.append(ns.substring(with: m.range).lowercased())
+        }
+        return out
+    }
+
+    /// Canonical form for mailbox comparison: lowercased, `+tag` stripped,
+    /// Gmail dots stripped (`U.sEr+news@Gmail.com` == `user@gmail.com`).
+    public static func normalize(_ email: String) -> String {
+        let trimmed = email.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let at = trimmed.lastIndex(of: "@") else { return trimmed }
+        var local = String(trimmed[trimmed.startIndex..<at])
+        let domain = String(trimmed[at...])
+        if let plus = local.firstIndex(of: "+") {
+            local = String(local[local.startIndex..<plus])
+        }
+        if domain == "@gmail.com" || domain == "@googlemail.com" {
+            local = local.replacingOccurrences(of: ".", with: "")
+        }
+        return local + domain
+    }
+
     // MARK: - Regex helpers
 
     public static func firstMatch(_ pattern: String, in text: String, options: NSRegularExpression.Options = []) -> String? {

@@ -123,3 +123,75 @@ func runParserTests() async {
 
     check(EmailParser.parse("   \n  ") == nil, "empty input returns nil")
 }
+
+func runRecipientExtractionTests() async {
+    suite("Recipient auto-extract")
+
+    // Newsletter: Delivered-To outranks To: and the body unsubscribe link.
+    let newsletter = EmailParser.parse(Samples.newsletter)!
+    checkEqual(newsletter.recipientCandidates.first ?? "", "jamie@example.com", "newsletter recipient from Delivered-To")
+
+    // Phishing: from the To: header, never the spammer's addresses.
+    let phish = EmailParser.parse(Samples.phishing)!
+    checkEqual(phish.recipientCandidates.first ?? "", "jamie@example.com", "phishing recipient from To header")
+    check(!phish.recipientCandidates.contains { $0.contains("paypa1") || $0.contains("randommail") || $0.contains("mailer-xyz") },
+          "spammer addresses excluded from recipients")
+
+    // Received: … for <addr> delivery hop, with no To: header present.
+    let receivedFor = EmailParser.parse("""
+    Received: from mail.spamco.net (mail.spamco.net [203.0.113.9])
+     by mx1.example.com with ESMTPS id a1b2c3
+     for <inbox@example.com>;
+    Thu, 18 Dec 2025 09:12:05 -0800 (PST)
+    From: "Deals" <deals@spamco.net>
+    Reply-To: deals@spamco.net
+    Subject: Weekend offer
+    Message-ID: <w1@spamco.net>
+    Content-Type: text/plain; charset=utf-8
+
+    Big sale today.
+    """)!
+    checkEqual(receivedFor.recipientCandidates.first ?? "", "inbox@example.com", "Received-for recipient")
+
+    // Role mailboxes (abuse@) never become the consumer identifier.
+    let roleMail = EmailParser.parse("""
+    From: X <promo@shop.io>
+    To: abuse@shop.io
+    Subject: hi
+    Message-ID: <r@shop.io>
+    Content-Type: text/plain; charset=utf-8
+
+    text
+    """)!
+    check(roleMail.recipientCandidates.isEmpty, "role mailbox filtered out")
+
+    // Percent-encoded recipient inside a tracked unsubscribe link.
+    let encoded = EmailParser.parse("""
+    From: blast@shop.io
+    Subject: Offer
+    Message-ID: <x@shop.io>
+    Content-Type: text/plain; charset=utf-8
+
+    Buy now! Unsubscribe: https://go.esp.net/u?e=user%40me.net&c=1
+    """)!
+    check(encoded.recipientCandidates.contains("user@me.net"), "encoded unsub recipient extracted")
+
+    // Loose mode: explicit "sent to … by …" phrasing.
+    let loose = EmailParser.parse("""
+    Hello, this email was sent to me@you.com by promo@spam.com. Reply STOP to opt out.
+    """)!
+    checkEqual(loose.fromAddress ?? "", "promo@spam.com", "loose sender via 'by'")
+    checkEqual(loose.recipientCandidates.first ?? "", "me@you.com", "loose recipient via 'sent to'")
+
+    // Normalization: Gmail dots, plus-tags, case.
+    checkEqual(HeaderParser.normalize("U.sEr+news@Gmail.com"), HeaderParser.normalize("user@gmail.com"), "gmail normalize")
+    checkEqual(HeaderParser.normalize("Me+Tag@Example.COM"), "me@example.com", "+tag normalize")
+
+    // ProfileAutoFill: no-op when it's already the same mailbox, suggest when different.
+    check(ProfileAutoFill.suggestedRecipient(parsed: phish, current: "Jamie+news@Example.com") == nil,
+          "no suggestion when normalized mailboxes match")
+    checkEqual(ProfileAutoFill.suggestedRecipient(parsed: phish, current: "someone@else.org") ?? "",
+               "jamie@example.com", "suggests recipient when different")
+    checkEqual(ProfileAutoFill.suggestedRecipient(parsed: phish, current: "") ?? "",
+               "jamie@example.com", "suggests recipient when profile empty")
+}
