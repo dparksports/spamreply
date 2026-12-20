@@ -4,3 +4,4 @@ build/
 *.xcuserstate
 xcuserdata/
 *.zip
+Assets/AppIcon.iconset/

@@ -1,14 +1,25 @@
-# SpamReply
+<p align="center">
+  <img src="Assets/icon_1024.png" width="128" alt="SpamReply app icon">
+</p>
 
-A native macOS app that helps California residents fight email spam and exercise their
-CCPA/CPRA rights: **paste any spam email → it classifies the sender → drafts the right
-response → sends it safely through your own mail accounts** (or unsubscribes without
-sending anything at all).
+<h1 align="center">SpamReply</h1>
 
-Everything runs **100% on-device**. The pasted email never leaves this Mac, and the app
-never asks for your mail credentials — it drives Apple Mail through macOS automation, so
-it works with whatever mail account(s) you already configured (Gmail, iCloud, Outlook,
-anything Mail.app supports).
+<p align="center">
+  <strong>Paste any spam email — send the right opt-out, automatically.</strong><br>
+  A native macOS app that helps California residents fight email spam and exercise
+  their CCPA/CPRA rights. 100% on-device; sends through your own mail accounts.
+</p>
+
+<p align="center">
+  <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue"></a>
+  <img alt="macOS 13+" src="https://img.shields.io/badge/macOS-13%2B-black">
+  <img alt="Swift" src="https://img.shields.io/badge/Swift-6.4%20toolchain-F05138">
+  <img alt="Tests" src="https://img.shields.io/badge/checks-131%20green-brightgreen">
+</p>
+
+<p align="center">
+  <img src="Assets/infographic.png" width="820" alt="SpamReply pipeline: paste → classify → opt out → track">
+</p>
 
 ## The pipeline
 
@@ -22,6 +33,12 @@ paste → parse → classify → plan → [send | unsubscribe | report] → hist
 | Same, but no one-click endpoint | **CCPA opt-out letter** (Cal. Civ. Code §§ 1798.120/1798.135, 15-business-day rule per 11 C.C.R. § 7026), deletions variant (§ 1798.105 + 45-day window per § 1798.130(a)(2)) as the alternative |
 | **Cold spam** (no list headers) | **Removal demand** citing CAN-SPAM (16 C.F.R. § 316.4, 10 business days) with CCPA opt-out language as backup |
 | **Suspected phishing** (spoof/phish scores high) | **Never replies.** Drafts a report to `reportphishing@apwg.org` / `spam@uce.gov` with headers + text + HTML body. Replying confirms your address is live. |
+
+**Auto-extracted identity** — your address is detected from the pasted message itself
+(`Delivered-To` → `Received: … for <…>` → `To:`/`Cc:` → "sent to …" body phrasing →
+emails embedded in tracked links), normalized (`U.sEr+news@Gmail.com` ≡ `user@gmail.com`),
+filtered against the sender and role mailboxes, then persisted and shown in the
+assessment card.
 
 ### Safety gates (the supervised Outbox)
 
@@ -40,7 +57,7 @@ needed, the UI is pure AppKit):
 
 ```bash
 swift build -c release
-./make-app.sh          # → build/SpamReply.app (ad-hoc signed)
+./make-app.sh          # → build/SpamReply.app (ad-hoc signed, icon included)
 open build/SpamReply.app
 ```
 
@@ -51,6 +68,12 @@ swift run SpamReplyTests
 ```
 
 Or run the binary directly: `swift run SpamReply`.
+
+Brand assets are generated with CoreGraphics, no image tools required:
+
+```bash
+swift run IconGen      # → Assets/icon_1024.png, Assets/AppIcon.icns, Assets/infographic.png
+```
 
 ### Local CI & releases
 
@@ -89,8 +112,8 @@ gh release create v$(date +%Y.%m.%d) build/dist/*.zip --title "SpamReply $(date 
    just want to see it work.
 4. Choose the exit: **Copy All** (works with any mail client, including Gmail web),
    **Open in Mail**, **Gmail Compose**, **Unsubscribe Now**, or **Add to Outbox**.
-5. Set your identity in **Profile…** — your email address is the consumer identifier in
-   every letter; it lives in `~/Library/Application Support/SpamReply/`.
+5. Set your identity in **Profile…** — usually auto-filled from the pasted message;
+   it lives in `~/Library/Application Support/SpamReply/`.
 
 ## Architecture
 
@@ -102,6 +125,7 @@ Sources/
     LinkExtractor.swift       HTML anchors + plain-text URLs
     UnsubscribeFinder.swift   List-Unsubscribe parsing, RFC 8058 detection, body fallback
     EmailParser.swift         entry point (full-header + loose modes)
+    ProfileAutoFill.swift     recipient detection → consumer identifier
     Classifier.swift          spoof/phish scoring → category
     TemplateEngine.swift      statute-cited letters
     ActionPlanner.swift       category → action pipeline
@@ -110,6 +134,8 @@ Sources/
     QueueProcessor.swift      supervised queue (enqueue + process due items)
   SpamReply/                — AppKit app shell (window, panes, menus, reminders)
   SpamReplyTests/           — self-contained harness (swift run SpamReplyTests)
+  IconGen/                  — CoreGraphics generator for icons + infographic
+Assets/                     — generated brand assets (icon set, .icns, infographic)
 ```
 
 Security notes: message content reaches the Mail bridge through **environment variables**,
@@ -127,3 +153,8 @@ inject script. The app needs no network except the RFC 8058 POSTs.
 - The Mail bridge sends from your default Mail account.
 - Ad-hoc signing means macOS may re-ask the Automation permission after rebuilds. For
   daily use, sign with a Developer ID and notarize.
+
+## License
+
+[Apache License 2.0](LICENSE) — © 2026 Dan Park. Brand assets in `Assets/` are part of
+the project and carry the same license.

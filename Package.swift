@@ -18,5 +18,8 @@ let package = Package(
             name: "SpamReplyTests",
             dependencies: ["SpamReplyCore"]
         ),
+        // Renders the app icon (.icns) and the HIG-styled infographic into
+        // Assets/ using CoreGraphics. Run with: swift run IconGen
+        .executableTarget(name: "IconGen"),
     ]
 )
