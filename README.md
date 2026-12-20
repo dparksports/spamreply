@@ -59,15 +59,18 @@ distributable zip under `build/dist/`:
 
 ```bash
 ./ci.sh            # version derived from the latest git tag
-./ci.sh 1.2.3      # explicit version
+./ci.sh 1.2.3      # explicit version override
 ```
+
+**Versioning is CalVer (date-based):** tags look like `v2026.12.19`; for
+multiple releases on the same day, append `.N` (`v2026.12.19.2`).
 
 Releases are cut locally with that artifact:
 
 ```bash
-git tag vX.Y.Z && git push origin vX.Y.Z
+git tag v$(date +%Y.%m.%d) && git push origin v$(date +%Y.%m.%d)
 ./ci.sh
-gh release create vX.Y.Z build/dist/*.zip --title "SpamReply vX.Y.Z" --notes "…"
+gh release create v$(date +%Y.%m.%d) build/dist/*.zip --title "SpamReply $(date +%Y.%m.%d)" --notes "…"
 ```
 
 ### First-run prompts
