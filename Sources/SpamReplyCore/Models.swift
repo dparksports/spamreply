@@ -1,0 +1,283 @@
+import Foundation
+
+// MARK: - Parsed email
+
+public enum EmailCategory: String, Codable, Sendable {
+    case legitimateMarketer
+    case coldSpam
+    case suspectedPhishing
+    case insufficient
+
+    public var displayName: String {
+        switch self {
+        case .legitimateMarketer: return "Legitimate marketer (list-managed)"
+        case .coldSpam: return "Cold spam (no list headers)"
+        case .suspectedPhishing: return "Suspected phishing — do not reply"
+        case .insufficient: return "Not enough structure to analyze"
+        }
+    }
+}
+
+public struct HeaderLine: Sendable, Equatable {
+    public let name: String   // lowercased
+    public let value: String
+
+    public init(name: String, value: String) {
+        self.name = name.lowercased()
+        self.value = value
+    }
+}
+
+public struct ExtractedLink: Sendable, Hashable {
+    public enum Source: String, Sendable {
+        case htmlAnchor
+        case plainText
+    }
+
+    public let url: URL
+    public let text: String
+    public let source: Source
+
+    public init(url: URL, text: String, source: Source) {
+        self.url = url
+        self.text = text
+        self.source = source
+    }
+}
+
+public struct UnsubscribeInfo: Sendable {
+    public let httpURLs: [URL]
+    public let mailtoAddresses: [String]
+    /// RFC 8058 one-click endpoint (only present when `List-Unsubscribe-Post: List-Unsubscribe=One-Click` exists).
+    public let oneClickURL: URL?
+    /// True when the List-Unsubscribe *header* was present (strongest signal of a list-managed, CAN-SPAM-compliant sender).
+    public let fromHeader: Bool
+
+    public init(httpURLs: [URL], mailtoAddresses: [String], oneClickURL: URL?, fromHeader: Bool) {
+        self.httpURLs = httpURLs
+        self.mailtoAddresses = mailtoAddresses
+        self.oneClickURL = oneClickURL
+        self.fromHeader = fromHeader
+    }
+
+    public var hasAny: Bool {
+        !httpURLs.isEmpty || !mailtoAddresses.isEmpty || oneClickURL != nil
+    }
+}
+
+public struct ParsedEmail: Sendable {
+    public let headerLines: [HeaderLine]
+    public let fromName: String?
+    public let fromAddress: String?
+    public let replyTo: String?
+    public let returnPath: String?
+    public let subject: String
+    public let date: Date?
+    public let textBody: String
+    public let htmlBody: String?
+    public let links: [ExtractedLink]
+    public let unsubscribe: UnsubscribeInfo?
+    /// True when real RFC 5322 headers were found (vs. a loose, rendered-text-only paste).
+    public let hadFullHeaders: Bool
+    public let messageID: String?
+
+    public init(
+        headerLines: [HeaderLine],
+        fromName: String?,
+        fromAddress: String?,
+        replyTo: String?,
+        returnPath: String?,
+        subject: String,
+        date: Date?,
+        textBody: String,
+        htmlBody: String?,
+        links: [ExtractedLink],
+        unsubscribe: UnsubscribeInfo?,
+        hadFullHeaders: Bool,
+        messageID: String?
+    ) {
+        self.headerLines = headerLines
+        self.fromName = fromName
+        self.fromAddress = fromAddress
+        self.replyTo = replyTo
+        self.returnPath = returnPath
+        self.subject = subject
+        self.date = date
+        self.textBody = textBody
+        self.htmlBody = htmlBody
+        self.links = links
+        self.unsubscribe = unsubscribe
+        self.hadFullHeaders = hadFullHeaders
+        self.messageID = messageID
+    }
+
+    public func header(_ name: String) -> String? {
+        let key = name.lowercased()
+        return headerLines.first { $0.name == key }?.value
+    }
+}
+
+// MARK: - Assessment
+
+public struct Assessment: Sendable {
+    public let category: EmailCategory
+    /// 0–100, higher = more signs the sender identity is faked.
+    public let spoofScore: Int
+    /// 0–100, higher = more signs of credential-harvesting intent.
+    public let phishingScore: Int
+    /// Human-readable explanations for every signal that fired.
+    public let reasons: [String]
+
+    public init(category: EmailCategory, spoofScore: Int, phishingScore: Int, reasons: [String]) {
+        self.category = category
+        self.spoofScore = spoofScore
+        self.phishingScore = phishingScore
+        self.reasons = reasons
+    }
+
+    public var displayName: String {
+        switch category {
+        case .legitimateMarketer: return "Legitimate marketer (list-managed)"
+        case .coldSpam: return "Cold spam (no list headers)"
+        case .suspectedPhishing: return "Suspected phishing — do not reply"
+        case .insufficient: return "Not enough structure to analyze"
+        }
+    }
+}
+
+// MARK: - Planned action
+
+public enum ActionKind: String, Codable, Sendable {
+    case oneClickUnsubscribe
+    case emailReply
+    case phishingReport
+    case manualOnly
+}
+
+public struct PlannedAction: Sendable {
+    public let kind: ActionKind
+    public let to: String
+    public let subject: String
+    public let body: String
+    public let oneClickURL: URL?
+    /// 0 or 1 alternative actions (array boxes the recursion), e.g. the formal
+    /// CCPA letter offered alongside a one-click unsubscribe.
+    public let secondary: [PlannedAction]
+    public let rationale: String
+
+    public init(
+        kind: ActionKind,
+        to: String,
+        subject: String,
+        body: String,
+        oneClickURL: URL?,
+        secondary: [PlannedAction],
+        rationale: String
+    ) {
+        self.kind = kind
+        self.to = to
+        self.subject = subject
+        self.body = body
+        self.oneClickURL = oneClickURL
+        self.secondary = secondary
+        self.rationale = rationale
+    }
+}
+
+// MARK: - Persistence models
+
+public struct Profile: Codable, Sendable, Equatable {
+    public var email: String
+    public var name: String
+
+    public init(email: String = "", name: String = "") {
+        self.email = email
+        self.name = name
+    }
+}
+
+public struct QueueItem: Codable, Sendable, Identifiable, Equatable {
+    public enum Status: String, Codable, Sendable {
+        case pending
+        case sent
+        case failed
+        case cancelled
+    }
+
+    public enum Kind: String, Codable, Sendable {
+        case oneClickUnsubscribe
+        case emailReply
+        case phishingReport
+    }
+
+    public let id: UUID
+    public let createdAt: Date
+    /// When this item becomes eligible to send (undo window expiry).
+    public var sendAt: Date
+    public let kind: Kind
+    public let to: String
+    public let subject: String
+    public let body: String
+    public let oneClickURL: URL?
+    public let senderAddress: String
+    public let originalSubject: String
+    public var status: Status
+    public var lastError: String?
+
+    public init(
+        id: UUID,
+        createdAt: Date,
+        sendAt: Date,
+        kind: Kind,
+        to: String,
+        subject: String,
+        body: String,
+        oneClickURL: URL?,
+        senderAddress: String,
+        originalSubject: String,
+        status: Status,
+        lastError: String? = nil
+    ) {
+        self.id = id
+        self.createdAt = createdAt
+        self.sendAt = sendAt
+        self.kind = kind
+        self.to = to
+        self.subject = subject
+        self.body = body
+        self.oneClickURL = oneClickURL
+        self.senderAddress = senderAddress
+        self.originalSubject = originalSubject
+        self.status = status
+        self.lastError = lastError
+    }
+}
+
+public struct HistoryEntry: Codable, Sendable, Identifiable {
+    public let id: UUID
+    public let date: Date
+    public let kind: QueueItem.Kind
+    public let senderAddress: String
+    public let originalSubject: String
+    /// "sent", "unsubscribed", "failed", "cancelled"
+    public let outcome: String
+    public let detail: String?
+
+    public init(
+        id: UUID = UUID(),
+        date: Date,
+        kind: QueueItem.Kind,
+        senderAddress: String,
+        originalSubject: String,
+        outcome: String,
+        detail: String? = nil
+    ) {
+        self.id = id
+        self.date = date
+        self.kind = kind
+        self.senderAddress = senderAddress
+        self.originalSubject = originalSubject
+        self.outcome = outcome
+        self.detail = detail
+    }
+}
