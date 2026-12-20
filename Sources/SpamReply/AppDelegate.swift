@@ -117,6 +117,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panes[.draft] = draft
         panes[.outbox] = OutboxPane(app: app)
         panes[.history] = HistoryPane(app: app)
+        panes[.cases] = CasesPane(app: app)
         panes[.about] = AboutPane()
     }
 

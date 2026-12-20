@@ -812,6 +812,166 @@ final class HistoryPane: StackPane, RefreshablePane {
     }
 }
 
+// MARK: - Cases pane (evidence ledger & escalation)
+
+@MainActor
+final class CasesPane: StackPane, RefreshablePane {
+    private let app: AppState
+    private var listBox: NSBox!
+    private var listStack: NSStackView!
+    private var detailBox: NSBox!
+    private var detailStack: NSStackView!
+    private var selectedCaseID: UUID?
+    private var notesEditor: NSTextView?
+    private var notesCaseID: UUID?
+    private let dateColumn = DateFormatter()
+
+    init(app: AppState) {
+        self.app = app
+        super.init()
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func loadView() {
+        super.loadView()
+        dateColumn.dateStyle = .medium
+        dateColumn.timeStyle = .none
+
+        addFullWidth(makeLabel("Case files archive every letter you've sent, grouped by sender domain. When a spammer keeps emailing, the log powers escalation letters, regulator complaints, and exports.", size: 12, color: .secondaryLabelColor))
+
+        listBox = NSBox()
+        listBox.boxType = .primary
+        listBox.title = "Case files"
+        listStack = NSStackView()
+        listStack.orientation = .vertical
+        listStack.alignment = .leading
+        listStack.spacing = 8
+        listStack.edgeInsets = NSEdgeInsets(top: 6, left: 10, bottom: 10, right: 10)
+        listBox.contentView = listStack
+        addFullWidth(listBox)
+
+        detailBox = NSBox()
+        detailBox.boxType = .primary
+        detailBox.title = "Case detail"
+        detailStack = NSStackView()
+        detailStack.orientation = .vertical
+        detailStack.alignment = .leading
+        detailStack.spacing = 8
+        detailStack.edgeInsets = NSEdgeInsets(top: 6, left: 10, bottom: 10, right: 10)
+        detailBox.contentView = detailStack
+        detailBox.isHidden = true
+        addFullWidth(detailBox)
+
+        refresh()
+    }
+
+    func refresh() {
+        rebuildList()
+        rebuildDetail()
+    }
+
+    // MARK: List
+
+    private func rebuildList() {
+        listStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        if app.cases.isEmpty {
+            listStack.addArrangedSubview(makeLabel("No cases yet. After your first letter goes out, its sender gets a case file that tracks everything — and future spam from the same domain auto-escalates.", size: 12, color: .secondaryLabelColor))
+        }
+        for caseFile in app.cases {
+            let row = NSStackView()
+            row.orientation = .horizontal
+            row.spacing = 10
+            row.addArrangedSubview(makeLabel(caseFile.senderDomain, size: 13, weight: .semibold))
+            row.addArrangedSubview(makeLabel("\(caseFile.letters.count) letter\(caseFile.letters.count == 1 ? "" : "s") · \(caseFile.spamSeenCount) spam since", size: 12, color: .secondaryLabelColor))
+            row.addArrangedSubview(hSpacer())
+            row.addArrangedSubview(ClosureButton(title: "Open") { [weak self] in
+                self?.selectedCaseID = caseFile.id
+                self?.rebuildDetail()
+            })
+            let box = NSBox()
+            box.boxType = .secondary
+            box.contentView = row
+            listStack.addArrangedSubview(box)
+            pinRow(box, inside: listStack)
+        }
+        pinToBox(listStack, box: listBox)
+    }
+
+    // MARK: Detail
+
+    private func rebuildDetail() {
+        detailStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+
+        guard let id = selectedCaseID,
+              let caseFile = app.cases.first(where: { $0.id == id }) else {
+            detailBox.isHidden = true
+            return
+        }
+        detailBox.isHidden = false
+
+        detailStack.addArrangedSubview(ClosureButton(title: "← All cases") { [weak self] in
+            self?.selectedCaseID = nil
+            self?.rebuildDetail()
+        })
+
+        detailStack.addArrangedSubview(makeLabel(caseFile.senderDomain, size: 16, weight: .semibold))
+        detailStack.addArrangedSubview(makeLabel("Contact on file: \(caseFile.senderAddress) · opened \(dateColumn.string(from: caseFile.createdAt))", size: 12, color: .secondaryLabelColor))
+        let spamLine = caseFile.spamSeenCount == 0
+            ? "No spam logged since your first notice."
+            : "\(caseFile.spamSeenCount) spam email\(caseFile.spamSeenCount == 1 ? "" : "s") logged since the first notice\(caseFile.lastSpamSeenAt.map { " — most recently \(dateColumn.string(from: $0))" } ?? "")."
+        let spamInfo = makeLabel(spamLine, size: 12, color: caseFile.spamSeenCount > 0 ? .systemOrange : .secondaryLabelColor)
+        spamInfo.lineBreakMode = .byWordWrapping
+        detailStack.addArrangedSubview(spamInfo)
+
+        let actions = NSStackView()
+        actions.orientation = .horizontal
+        actions.spacing = 8
+        actions.addArrangedSubview(ClosureButton(title: "Draft Follow-up Letter") { [weak self] in self?.app.draftFollowUp(for: caseFile) })
+        actions.addArrangedSubview(ClosureButton(title: "Copy CA AG Complaint") { [weak self] in self?.app.copyComplaint(for: caseFile, regulator: "California Attorney General") })
+        actions.addArrangedSubview(ClosureButton(title: "Copy FTC Complaint") { [weak self] in self?.app.copyComplaint(for: caseFile, regulator: "Federal Trade Commission") })
+        actions.addArrangedSubview(ClosureButton(title: "Export Markdown…") { [weak self] in self?.app.exportCaseMarkdown(caseFile) })
+        detailStack.addArrangedSubview(actions)
+
+        let timelineTitle = makeLabel("Timeline", size: 13, weight: .semibold)
+        detailStack.addArrangedSubview(timelineTitle)
+        let letters = caseFile.letters.sorted { $0.sentAt > $1.sentAt }
+        if letters.isEmpty {
+            detailStack.addArrangedSubview(makeLabel("(no letters yet)", size: 12, color: .tertiaryLabelColor))
+        }
+        for letter in letters {
+            let row = NSStackView()
+            row.orientation = .horizontal
+            row.spacing = 8
+            row.alignment = .firstBaseline
+            row.addArrangedSubview(makeLabel(dateColumn.string(from: letter.sentAt), size: 12, color: .secondaryLabelColor))
+            row.addArrangedSubview(makeLabel(TemplateEngine.kindLabel(letter.kind), size: 12))
+            detailStack.addArrangedSubview(row)
+        }
+
+        let notesTitle = makeLabel("Your notes", size: 13, weight: .semibold)
+        detailStack.addArrangedSubview(notesTitle)
+        if notesEditor == nil || notesCaseID != caseFile.id {
+            let (editorScroll, editor) = makeTextView(font: .systemFont(ofSize: 12), height: 70)
+            editor.string = caseFile.notes
+            notesEditor = editor
+            notesCaseID = caseFile.id
+            detailStack.addArrangedSubview(editorScroll)
+            pinRow(editorScroll, inside: detailStack)
+        } else if let editor = notesEditor, let scroll = editor.enclosingScrollView {
+            detailStack.addArrangedSubview(scroll)
+            pinRow(scroll, inside: detailStack)
+        }
+        detailStack.addArrangedSubview(ClosureButton(title: "Save Notes") { [weak self] in
+            guard let self, let editor = self.notesEditor else { return }
+            self.app.saveCaseNotes(caseFile, notes: editor.string)
+        })
+
+        pinToBox(detailStack, box: detailBox)
+    }
+
+}
+
 // MARK: - About pane
 
 @MainActor
@@ -839,6 +999,8 @@ final class AboutPane: NSViewController {
         3. Everything goes through a supervised Outbox with a 10-minute undo window, daily send limits (default 25) to protect your account from provider throttling, and a 7-day cooldown per sender.
 
         4. History tracks the CCPA response clocks: businesses must respond within 45 days (Cal. Civ. Code § 1798.130(a)(2)), extendable by 45 more. You get notifications at those marks.
+
+        5. If the sender keeps emailing, Cases has your back: every letter is archived verbatim per sender domain, continued spam is counted, and the app drafts SECOND/THIRD/FINAL notices citing the whole log — plus ready-to-paste CA AG and FTC complaint packs and a Markdown export for records.
 
         Permissions
         • Sending asks macOS to let this app control Mail (one system prompt).

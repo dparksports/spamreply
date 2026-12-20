@@ -1,4 +1,5 @@
 import AppKit
+import UniformTypeIdentifiers
 import UserNotifications
 import SpamReplyCore
 
@@ -8,12 +9,13 @@ import SpamReplyCore
 final class AppState {
 
     enum Section: String, CaseIterable {
-        case draft, outbox, history, about
+        case draft, outbox, history, cases, about
         var title: String {
             switch self {
             case .draft: return "Draft"
             case .outbox: return "Outbox"
             case .history: return "History"
+            case .cases: return "Cases"
             case .about: return "About"
             }
         }
@@ -33,6 +35,7 @@ final class AppState {
     var profile: Profile = Profile()
     var queue: [QueueItem] = []
     var history: [HistoryEntry] = []
+    var cases: [CaseFile] = []
     var statusMessage: String?
     var sentToday = (email: 0, oneClick: 0)
 
@@ -46,12 +49,13 @@ final class AppState {
     // MARK: - Engine
 
     let store = Store()
+    let caseStore = CaseStore()
     let mailer: MailSending = MailBridge()
     let poster: OneClickPosting = OneClickUnsubscriber()
     private(set) var processor: QueueProcessor!
 
     init() {
-        processor = QueueProcessor(store: store, mailer: mailer, poster: poster)
+        processor = QueueProcessor(store: store, mailer: mailer, poster: poster, caseStore: caseStore)
     }
 
     private var remindedItemIDs = Set<UUID>()
@@ -66,6 +70,7 @@ final class AppState {
     func refresh() async {
         queue = await store.queue()
         history = await store.history()
+        cases = await caseStore.cases()
         sentToday = await store.sentCountsToday(now: Date())
     }
 
@@ -141,13 +146,38 @@ final class AppState {
             Task { await store.setProfile(profile) }
         }
 
-        plan = ActionPlanner.plan(parsed: p, assessment: a, profile: profile)
+        // Repeat offender? Escalate against the case file automatically.
+        let caseFile = existingCase(for: p)
+        plan = ActionPlanner.plan(parsed: p, assessment: a, profile: profile, caseFile: caseFile)
         showingAlternative = false
         if let action = plan {
             apply(action)
         }
+        if let caseFile, !caseFile.letters.isEmpty,
+           a.category != .suspectedPhishing, a.category != .insufficient {
+            let plural = caseFile.letters.count == 1 ? "" : "s"
+            let spamPlural = caseFile.spamSeenCount == 1 ? "" : "s"
+            let prefix = note == nil ? "" : note! + " "
+            note = prefix + "Repeat offender: drafting escalation letter #\(caseFile.letters.count + 1), citing \(caseFile.letters.count) prior notice\(plural) and \(caseFile.spamSeenCount) spam sighting\(spamPlural) since. Full log under Cases."
+        }
+
+        // Log the sighting (only counts against existing cases).
+        if let sender = p.fromAddress {
+            Task { @MainActor [weak self] in
+                await self?.caseStore.recordSpamSighting(senderAddress: sender)
+                await self?.refresh()
+            }
+        }
+
         statusMessage = note
         notify()
+    }
+
+    /// The case file for this sender's domain, if a letter was ever sent.
+    func existingCase(for parsed: ParsedEmail?) -> CaseFile? {
+        guard let parsed, let sender = parsed.fromAddress,
+              let domain = Classifier.domain(of: sender) else { return nil }
+        return cases.first { $0.senderDomain == domain }
     }
 
     /// Increments whenever the plan's letter text is (re)applied, so the UI can
@@ -181,13 +211,76 @@ final class AppState {
         profile = newProfile
         await store.setProfile(profile)
         if parsed != nil, let a = assessment {
-            plan = ActionPlanner.plan(parsed: parsed!, assessment: a, profile: profile)
+            plan = ActionPlanner.plan(parsed: parsed!, assessment: a, profile: profile, caseFile: existingCase(for: parsed))
             if !showingAlternative, let action = plan {
                 apply(action)
             }
         }
         statusMessage = "Profile saved."
         notify()
+    }
+
+    // MARK: - Case files
+
+    /// Loads an escalation draft for a case into the Draft pane.
+    func draftFollowUp(for caseFile: CaseFile) {
+        let letter = TemplateEngine.followUpNotice(caseFile: caseFile, latestSpam: nil, profile: profile)
+        plan = PlannedAction(
+            kind: .emailReply,
+            to: caseFile.senderAddress,
+            subject: letter.subject,
+            body: letter.body,
+            oneClickURL: nil,
+            secondary: [],
+            rationale: "Escalation draft from the case file for \(caseFile.senderDomain) — \(caseFile.letters.count) prior notice\(caseFile.letters.count == 1 ? "" : "s") on record, \(caseFile.spamSeenCount) spam sighting\(caseFile.spamSeenCount == 1 ? "" : "s") since. Review, then Add to Outbox."
+        )
+        showingAlternative = false
+        if let action = plan {
+            apply(action)
+        }
+        section = .draft
+        statusMessage = "Escalation draft loaded — review, then Add to Outbox."
+        notify()
+    }
+
+    /// Copies regulator complaint text (CA AG / FTC web forms).
+    func copyComplaint(for caseFile: CaseFile, regulator: String) {
+        let complaint = TemplateEngine.regulatorComplaint(caseFile: caseFile, profile: profile, regulator: regulator)
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(complaint.body, forType: .string)
+        let form = regulator.contains("Attorney") ? "oag.ca.gov" : "reportfraud.ftc.gov"
+        statusMessage = "Complaint copied — paste into the \(form) form. Subject line: \"\(complaint.subject)\"."
+        notify()
+    }
+
+    /// Exports the full case file (chronology + verbatim letters) as Markdown.
+    func exportCaseMarkdown(_ caseFile: CaseFile) {
+        let md = TemplateEngine.caseMarkdown(caseFile: caseFile, profile: profile)
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.plainText]
+        panel.nameFieldStringValue = "SpamReply-case-\(caseFile.senderDomain).md"
+        panel.message = "Full case file: chronology plus every letter verbatim."
+        if panel.runModal() == .OK, let url = panel.url {
+            do {
+                try md.write(to: url, atomically: true, encoding: .utf8)
+                statusMessage = "Case exported to \(url.lastPathComponent)."
+            } catch {
+                statusMessage = "Export failed: \(error.localizedDescription)"
+            }
+        }
+        notify()
+    }
+
+    func saveCaseNotes(_ caseFile: CaseFile, notes: String) {
+        var updated = caseFile
+        updated.notes = notes
+        Task {
+            await caseStore.update(updated)
+            await refresh()
+            statusMessage = "Case notes saved."
+            notify()
+        }
     }
 
     // MARK: - Copy / open actions
@@ -296,7 +389,9 @@ final class AppState {
                     action: action,
                     senderAddress: parsed?.fromAddress ?? editableTo,
                     originalSubject: parsed?.subject ?? "",
-                    sendAt: sendAt
+                    sendAt: sendAt,
+                    spamMessageID: parsed?.messageID,
+                    spamDate: parsed?.date
                 )
                 let minutes = max(0, Int(item.sendAt.timeIntervalSinceNow / 60))
                 statusMessage = item.kind == .oneClickUnsubscribe
@@ -327,7 +422,9 @@ final class AppState {
                     action: action,
                     senderAddress: parsed?.fromAddress ?? "",
                     originalSubject: parsed?.subject ?? "",
-                    sendAt: Date()
+                    sendAt: Date(),
+                    spamMessageID: parsed?.messageID,
+                    spamDate: parsed?.date
                 )
                 let processed = await processor.processDue()
                 reportReminders(for: processed)

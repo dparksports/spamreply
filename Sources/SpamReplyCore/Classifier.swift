@@ -170,7 +170,7 @@ public enum Classifier {
 
     // MARK: - Helpers
 
-    static func domain(of address: String) -> String? {
+    public static func domain(of address: String) -> String? {
         guard let at = address.lastIndex(of: "@"), address.index(after: at) < address.endIndex else { return nil }
         return String(address[address.index(after: at)...]).lowercased()
     }

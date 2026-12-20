@@ -50,6 +50,19 @@ assessment card.
 - **Audit history** with the CCPA response clocks: badges turn at the 45-day window and
   90-day extended window, with local notifications at those marks
 
+### Case files & escalation (when they don't stop)
+
+Every letter sent is archived verbatim in a per-sender-domain **case file**. When spam
+from the same domain arrives again, the app matches the case, counts the sighting, and
+**auto-escalates the next draft** — SECOND NOTICE, then THIRD, then FINAL — each citing
+the prior letters by date and warning that every post-deadline email is a separate
+violation (16 C.F.R. § 316.4; 11 C.C.R. § 7026; § 1798.135). The Cases pane provides:
+
+- **Timeline** of all letters plus post-notice spam sightings, with your own notes
+- **Regulator complaint packs** — ready-to-paste text for the California AG
+  (oag.ca.gov) and the FTC (reportfraud.ftc.gov), with chronology and statute citations
+- **Markdown export** — full case file (chronology + verbatim letters) for lawyers or records
+
 ## Build & run
 
 Requires macOS 13+ and the Swift toolchain (Command Line Tools are enough — no Xcode
@@ -131,6 +144,8 @@ Sources/
     ActionPlanner.swift       category → action pipeline
     Senders.swift             RFC 8058 POSTer + Mail.app osascript bridge
     Store.swift               JSON persistence + rate limiter
+    CaseStore.swift           evidence ledger: per-domain case files
+    NetworkSafety.swift       one-click endpoint validation (SSRF guards)
     QueueProcessor.swift      supervised queue (enqueue + process due items)
   SpamReply/                — AppKit app shell (window, panes, menus, reminders)
   SpamReplyTests/           — self-contained harness (swift run SpamReplyTests)

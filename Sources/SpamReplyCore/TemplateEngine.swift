@@ -104,9 +104,156 @@ public enum TemplateEngine {
         return (subject, body)
     }
 
+    // MARK: - Escalation (case-file driven)
+
+    /// Escalation letter citing the full prior-correspondence log. The Nth
+    /// re-contact drafts a SECOND / THIRD / FINAL notice.
+    public static func followUpNotice(
+        caseFile: CaseFile,
+        latestSpam: ParsedEmail?,
+        profile: Profile
+    ) -> (subject: String, body: String) {
+        let letters = caseFile.letters.sorted { $0.sentAt < $1.sentAt }
+        let ordinal: String
+        switch letters.count {
+        case 1: ordinal = "SECOND NOTICE"
+        case 2: ordinal = "THIRD NOTICE"
+        default: ordinal = "FINAL NOTICE"
+        }
+
+        let subject = "\(ordinal) — Stop Emailing This Address / Opt-Out Violations (CCPA & CAN-SPAM)"
+        var body = """
+        \(greeting(latestSpam)),
+
+        This is my \(ordinal.lowercased()) regarding the marketing email your organization continues to send to \(userIdentifier(profile)). For the record, my prior notices to you:
+
+        """
+        for letter in letters {
+            body += "  • \(kindLabel(letter.kind)) sent \(shortDate(letter.sentAt)) to \(letter.to) — subject: \"\(letter.subject)\"\n"
+        }
+        if caseFile.spamSeenCount > 0 {
+            body += "\nMy records show \(caseFile.spamSeenCount) further email\(caseFile.spamSeenCount == 1 ? "" : "s") from this sender logged since the first notice\(caseFile.lastSpamSeenAt.map { ", most recently on \(shortDate($0))" } ?? "").\n"
+        } else if let spam = latestSpam, let date = spam.date {
+            body += "\nThe most recent marketing email arrived \(shortDate(date)) — after every deadline above.\n"
+        }
+
+        body += """
+
+        Honoring an opt-out within ten (10) business days is mandatory under the CAN-SPAM Act, 16 C.F.R. § 316.4. Under the California Consumer Privacy Act, opt-outs must be completed within fifteen (15) business days (11 C.C.R. § 7026), and continued sale or sharing of my personal information after a direct opt-out violates Cal. Civ. Code § 1798.135. Each marketing email sent after those deadlines is a separate violation.
+
+        Cease all email to this address immediately. If the violations continue, I will file complaints with the California Attorney General (oag.ca.gov) and the Federal Trade Commission (reportfraud.ftc.gov), attaching this correspondence log. Copies of my prior notices follow below.
+
+        Regards,
+        \(signatureBlock(profile))
+
+
+        ---------- PRIOR CORRESPONDENCE ----------
+
+        """
+        for letter in letters {
+            body += "--- \(shortDate(letter.sentAt)) — \(letter.subject) ---\n"
+            body += String(letter.body.prefix(8_000))
+            body += "\n\n"
+        }
+        return (subject, body)
+    }
+
+    /// Ready-to-paste complaint text for a regulator web form (CA AG / FTC).
+    public static func regulatorComplaint(
+        caseFile: CaseFile,
+        profile: Profile,
+        regulator: String
+    ) -> (subject: String, body: String) {
+        let letters = caseFile.letters.sorted { $0.sentAt < $1.sentAt }
+        let subject = "Consumer complaint: \(caseFile.senderDomain) — continued opt-out violations (CCPA / CAN-SPAM)"
+        let body = """
+        Complaint against: \(caseFile.senderDomain) (contact on file: \(caseFile.senderAddress))
+        Submitted to: \(regulator)
+        Complainant: \(profile.email.isEmpty ? "[my email address]" : profile.email)\(profile.name.isEmpty ? "" : " (\(profile.name))")
+
+        Summary
+        I am a California resident. I sent \(letters.count) opt-out notice\(letters.count == 1 ? "" : "s") to this sender, in writing, citing the applicable statutes. The sender has continued to email me: my log records \(caseFile.spamSeenCount) further message\(caseFile.spamSeenCount == 1 ? "" : "s") after the first notice. Each marketing email after the statutory opt-out deadlines is a separate violation.
+
+        Chronology
+        \(chronology(caseFile))
+
+        Statutes implicated
+        • CAN-SPAM Act, 16 C.F.R. § 316.4 — opt-out requests must be honored within ten (10) business days.
+        • California Consumer Privacy Act, Cal. Civ. Code §§ 1798.120, 1798.135 — opt-out of sale/sharing; process within fifteen (15) business days per 11 C.C.R. § 7026; service-provider notification per § 1798.135(d).
+        • Cal. Civ. Code § 1798.130(a)(2) — response deadlines for consumer requests.
+        • Continued violations after notice support civil penalties and injunctive relief.
+
+        Requested action
+        Investigate this sender's opt-out handling and unsubscribe mechanism, and take enforcement action as appropriate. A full correspondence log (all notices verbatim, with dates) is available and was generated with the accompanying case-file export.
+
+        Respectfully,
+        \(signatureBlock(profile))
+        """
+        return (subject, body)
+    }
+
+    /// Full case file as Markdown — timeline plus verbatim letters.
+    public static func caseMarkdown(caseFile: CaseFile, profile: Profile) -> String {
+        let letters = caseFile.letters.sorted { $0.sentAt < $1.sentAt }
+        var md = """
+        # SpamReply case file — \(caseFile.senderDomain)
+
+        - Complainant: \(profile.email.isEmpty ? "[my email address]" : profile.email)\(profile.name.isEmpty ? "" : " (\(profile.name))")
+        - Sender contact on file: \(caseFile.senderAddress)
+        - Case opened: \(shortDate(caseFile.createdAt))
+        - Letters sent: \(letters.count)
+        - Spam seen since first notice: \(caseFile.spamSeenCount)\(caseFile.lastSpamSeenAt.map { " (last \(shortDate($0)))" } ?? "")
+        \(caseFile.notes.isEmpty ? "" : "\n## Notes\n\n\(caseFile.notes)\n")
+
+        ## Chronology
+
+        \(chronology(caseFile))
+
+        ## Letters (verbatim)
+
+        """
+        for letter in letters {
+            md += "### \(shortDate(letter.sentAt)) — \(kindLabel(letter.kind)) — to: \(letter.to)\n\n"
+            md += "**Subject:** \(letter.subject)\n\n"
+            if let mid = letter.spamMessageID {
+                md += "*Triggered by spam Message-ID: \(mid)*\n\n"
+            }
+            md += "```\n\(letter.body)\n```\n\n"
+        }
+        return md
+    }
+
+    /// One line per letter, then one line summarizing post-notice spam.
+    static func chronology(_ caseFile: CaseFile) -> String {
+        let letters = caseFile.letters.sorted { $0.sentAt < $1.sentAt }
+        var lines = letters.map {
+            "• \(shortDate($0.sentAt)) — \(kindLabel($0.kind)) sent to \($0.to): \"\($0.subject)\""
+        }
+        if caseFile.spamSeenCount > 0 {
+            lines.append("• \(caseFile.spamSeenCount) further marketing email\(caseFile.spamSeenCount == 1 ? "" : "s") received after the first notice\(caseFile.lastSpamSeenAt.map { ", most recently \(shortDate($0))" } ?? "") — each a separate CAN-SPAM/CCPA violation")
+        }
+        return lines.isEmpty ? "(no correspondence recorded)" : lines.joined(separator: "\n")
+    }
+
+    public static func kindLabel(_ kind: QueueItem.Kind) -> String {
+        switch kind {
+        case .oneClickUnsubscribe: return "RFC 8058 one-click unsubscribe"
+        case .emailReply: return "CCPA opt-out letter"
+        case .phishingReport: return "phishing report"
+        }
+    }
+
+    static func shortDate(_ date: Date) -> String {
+        let df = DateFormatter()
+        df.dateStyle = .medium
+        df.timeStyle = .none
+        return df.string(from: date)
+    }
+
     // MARK: - Helpers
 
-    static func greeting(_ parsed: ParsedEmail) -> String {
+    static func greeting(_ parsed: ParsedEmail?) -> String {
+        guard let parsed else { return "To the sender of this message" }
         let name = parsed.fromName?.trimmingCharacters(in: .whitespaces) ?? ""
         if !name.isEmpty { return "To \(name)" }
         return "To the sender of this message"

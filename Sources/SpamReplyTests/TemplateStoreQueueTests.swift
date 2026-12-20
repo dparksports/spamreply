@@ -30,13 +30,11 @@ actor MockPoster: OneClickPosting {
     func postedCount() -> Int { posted.count }
 }
 
-@MainActor
 func makeStore() -> Store {
     Store(directory: FileManager.default.temporaryDirectory
         .appendingPathComponent("SRTests-\(UUID().uuidString)"))
 }
 
-@MainActor
 func replyAction() -> PlannedAction {
     PlannedAction(
         kind: .emailReply, to: "promo@shop.com", subject: "Opt out", body: "Please stop.",
@@ -49,6 +47,7 @@ func runTemplateStoreQueueTests() async {
     await runStoreTests()
     do {
         try await runQueueTests()
+        try await runCaseFileTests()
     } catch {
         failureList.append("[Queue processor] harness error: \(error)")
     }
@@ -286,4 +285,109 @@ func runQueueTests() async throws {
         )
         checkEqual(item.status, QueueItem.Status.pending, "one-click unaffected by email cooldown")
     }
+}
+
+// MARK: - Case files & escalation
+
+func makeCaseStore() -> CaseStore {
+    CaseStore(directory: FileManager.default.temporaryDirectory
+        .appendingPathComponent("SRCases-\(UUID().uuidString)"))
+}
+
+func runCaseFileTests() async throws {
+    suite("Case files & escalation")
+    let profile = Profile(email: "jamie@example.com", name: "Jamie Example")
+
+    // Store: letters archived, matched at domain level
+    let caseStore = makeCaseStore()
+    let first = LetterRecord(
+        sentAt: Date(timeIntervalSinceNow: -86_400 * 3),
+        kind: .emailReply,
+        to: "promo@shop.com",
+        subject: "Do Not Sell or Share — Opt-Out Request (CCPA)",
+        body: "FIRST LETTER BODY",
+        originalSubject: "Deals",
+        spamMessageID: "<spam-1@shop.com>"
+    )
+    _ = await caseStore.recordLetter(first, senderAddress: "promo@shop.com")
+    await caseStore.recordSpamSighting(senderAddress: "news@shop.com", now: Date(timeIntervalSinceNow: -3600))
+
+    let file = await caseStore.caseFor(senderAddress: "other@shop.com")
+    check(file != nil, "case matched across addresses by domain")
+    checkEqual(file?.letters.count ?? 0, 1, "one letter on file")
+    checkEqual(file?.spamSeenCount ?? 0, 1, "spam sighting counted")
+    checkEqual(file?.letters.first?.spamMessageID ?? "", "<spam-1@shop.com>", "evidence tie-back stored")
+
+    // Sightings never create cases out of thin air
+    await caseStore.recordSpamSighting(senderAddress: "brand-new@nowhere.io")
+    let nowhere = await caseStore.caseFor(senderAddress: "brand-new@nowhere.io")
+    check(nowhere == nil, "sightings don't create cases")
+
+    // Follow-up template: SECOND NOTICE with citations + prior letters
+    let followUp = TemplateEngine.followUpNotice(caseFile: file!, latestSpam: nil, profile: profile)
+    check(followUp.subject.hasPrefix("SECOND NOTICE"), "second notice ordinal")
+    check(followUp.body.contains("FIRST LETTER BODY"), "prior correspondence verbatim")
+    check(followUp.body.contains("16 C.F.R. § 316.4"), "CAN-SPAM citation")
+    check(followUp.body.contains("7026"), "15-business-day citation")
+    check(followUp.body.contains("1798.135"), "CCPA citation")
+    check(followUp.body.contains("1 further email"), "sighting count cited")
+
+    // Second letter on file → THIRD NOTICE
+    _ = await caseStore.recordLetter(
+        LetterRecord(sentAt: Date(), kind: .emailReply, to: "promo@shop.com", subject: "Second notice", body: "SECOND LETTER", originalSubject: "Deals"),
+        senderAddress: "promo@shop.com"
+    )
+    let updated = await caseStore.caseFor(senderAddress: "x@shop.com")
+    checkEqual(updated?.letters.count ?? 0, 2, "two letters on file")
+    let third = TemplateEngine.followUpNotice(caseFile: updated!, latestSpam: nil, profile: profile)
+    check(third.subject.hasPrefix("THIRD NOTICE"), "third notice ordinal")
+
+    // Planner escalation: repeat offender → follow-up primary, one-click demoted
+    let marketer = EmailParser.parse(Samples.newsletter)!
+    let assessment = Classifier.assess(marketer)
+    let escalated = ActionPlanner.plan(parsed: marketer, assessment: assessment, profile: profile, caseFile: updated)
+    checkEqual(escalated.kind, ActionKind.emailReply, "escalation replaces one-click primary")
+    check(escalated.subject.hasPrefix("THIRD NOTICE"), "escalated subject")
+    check(escalated.secondary.contains { $0.kind == .oneClickUnsubscribe }, "one-click kept as alternative")
+    check(escalated.rationale.contains("prior notice"), "escalation rationale")
+    check(escalated.body.contains("SECOND LETTER"), "escalation cites latest letter")
+
+    // No case file → original plan untouched
+    let plain = ActionPlanner.plan(parsed: marketer, assessment: assessment, profile: profile)
+    checkEqual(plain.kind, ActionKind.oneClickUnsubscribe, "no case → original primary kept")
+    check(!plain.subject.hasPrefix("THIRD"), "no escalation without case")
+
+    // Regulator complaint pack
+    let complaint = TemplateEngine.regulatorComplaint(caseFile: updated!, profile: profile, regulator: "California Attorney General")
+    check(complaint.body.contains("shop.com"), "complaint names the domain")
+    check(complaint.body.contains("California Attorney General"), "regulator named")
+    check(complaint.body.contains("2 opt-out notices"), "chronology letter count")
+    check(complaint.body.contains("1798.135"), "CCPA statute cited")
+    check(complaint.body.contains("1 further marketing email"), "post-notice violations counted")
+
+    // Queue processor archives successful sends into the case store
+    let store = makeStore()
+    let archivingStore = makeCaseStore()
+    let processor = QueueProcessor(store: store, mailer: MockMailer(), poster: MockPoster(), caseStore: archivingStore)
+    _ = try await processor.enqueue(
+        action: replyAction(), senderAddress: "fresh@vendor.io",
+        originalSubject: "s", sendAt: Date().addingTimeInterval(-10),
+        spamMessageID: "<orig@vendor.io>"
+    )
+    _ = await processor.processDue()
+    let archived = await caseStoreQuiet(archivingStore, sender: "fresh@vendor.io")
+    checkEqual(archived?.letters.count ?? 0, 1, "sent letter archived automatically")
+    checkEqual(archived?.letters.first?.body ?? "", "Please stop.", "archived body matches sent letter")
+    checkEqual(archived?.letters.first?.spamMessageID ?? "", "<orig@vendor.io>", "archived evidence tie-back")
+
+    // Markdown export
+    let md = TemplateEngine.caseMarkdown(caseFile: updated!, profile: profile)
+    check(md.contains("# SpamReply case file — shop.com"), "markdown header")
+    check(md.contains("SECOND LETTER"), "verbatim letters exported")
+    check(md.contains("Spam seen since first notice: 1"), "sighting count in export")
+}
+
+/// CaseStore is an actor — small await wrapper for the assertions above.
+func caseStoreQuiet(_ store: CaseStore, sender: String) async -> CaseFile? {
+    await store.caseFor(senderAddress: sender)
 }

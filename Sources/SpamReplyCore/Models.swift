@@ -228,6 +228,33 @@ public struct QueueItem: Codable, Sendable, Identifiable, Equatable {
     public let originalSubject: String
     public var status: Status
     public var lastError: String?
+    /// Evidence tie-back: the original spam's Message-ID and date.
+    public let spamMessageID: String?
+    public let spamDate: Date?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, createdAt, sendAt, kind, to, subject, body, oneClickURL
+        case senderAddress, originalSubject, status, lastError
+        case spamMessageID, spamDate
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        createdAt = try c.decode(Date.self, forKey: .createdAt)
+        sendAt = try c.decode(Date.self, forKey: .sendAt)
+        kind = try c.decode(Kind.self, forKey: .kind)
+        to = try c.decode(String.self, forKey: .to)
+        subject = try c.decode(String.self, forKey: .subject)
+        body = try c.decode(String.self, forKey: .body)
+        oneClickURL = try c.decodeIfPresent(URL.self, forKey: .oneClickURL)
+        senderAddress = try c.decode(String.self, forKey: .senderAddress)
+        originalSubject = try c.decode(String.self, forKey: .originalSubject)
+        status = try c.decode(Status.self, forKey: .status)
+        lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
+        spamMessageID = try c.decodeIfPresent(String.self, forKey: .spamMessageID)
+        spamDate = try c.decodeIfPresent(Date.self, forKey: .spamDate)
+    }
 
     public init(
         id: UUID,
@@ -241,7 +268,9 @@ public struct QueueItem: Codable, Sendable, Identifiable, Equatable {
         senderAddress: String,
         originalSubject: String,
         status: Status,
-        lastError: String? = nil
+        lastError: String? = nil,
+        spamMessageID: String? = nil,
+        spamDate: Date? = nil
     ) {
         self.id = id
         self.createdAt = createdAt
@@ -255,6 +284,8 @@ public struct QueueItem: Codable, Sendable, Identifiable, Equatable {
         self.originalSubject = originalSubject
         self.status = status
         self.lastError = lastError
+        self.spamMessageID = spamMessageID
+        self.spamDate = spamDate
     }
 }
 
@@ -284,5 +315,73 @@ public struct HistoryEntry: Codable, Sendable, Identifiable {
         self.originalSubject = originalSubject
         self.outcome = outcome
         self.detail = detail
+    }
+}
+
+// MARK: - Case files (evidence ledger for escalation)
+
+/// One immutable archived letter exactly as it was sent.
+public struct LetterRecord: Codable, Sendable, Identifiable, Equatable {
+    public let id: UUID
+    public let sentAt: Date
+    public let kind: QueueItem.Kind
+    public let to: String
+    public let subject: String
+    public let body: String
+    public let originalSubject: String
+    /// Message-ID of the spam that triggered this letter (evidence tie-back).
+    public let spamMessageID: String?
+
+    public init(
+        id: UUID = UUID(),
+        sentAt: Date,
+        kind: QueueItem.Kind,
+        to: String,
+        subject: String,
+        body: String,
+        originalSubject: String,
+        spamMessageID: String? = nil
+    ) {
+        self.id = id
+        self.sentAt = sentAt
+        self.kind = kind
+        self.to = to
+        self.subject = subject
+        self.body = body
+        self.originalSubject = originalSubject
+        self.spamMessageID = spamMessageID
+    }
+}
+
+/// Per-sender-domain evidence file: every letter sent, plus counts of spam
+/// seen since opt-out. Powers escalation letters and regulator complaints.
+public struct CaseFile: Codable, Sendable, Identifiable, Equatable {
+    public let id: UUID
+    public var senderDomain: String
+    public var senderAddress: String
+    public var createdAt: Date
+    public var letters: [LetterRecord]
+    public var spamSeenCount: Int
+    public var lastSpamSeenAt: Date?
+    public var notes: String
+
+    public init(
+        id: UUID = UUID(),
+        senderDomain: String,
+        senderAddress: String,
+        createdAt: Date,
+        letters: [LetterRecord] = [],
+        spamSeenCount: Int = 0,
+        lastSpamSeenAt: Date? = nil,
+        notes: String = ""
+    ) {
+        self.id = id
+        self.senderDomain = senderDomain
+        self.senderAddress = senderAddress
+        self.createdAt = createdAt
+        self.letters = letters
+        self.spamSeenCount = spamSeenCount
+        self.lastSpamSeenAt = lastSpamSeenAt
+        self.notes = notes
     }
 }

@@ -4,7 +4,12 @@ import Foundation
 /// verified-recipient CCPA reply → phishing report (never reply to phish).
 public enum ActionPlanner {
 
-    public static func plan(parsed: ParsedEmail, assessment: Assessment, profile: Profile) -> PlannedAction {
+    public static func plan(
+        parsed: ParsedEmail,
+        assessment: Assessment,
+        profile: Profile,
+        caseFile: CaseFile? = nil
+    ) -> PlannedAction {
         switch assessment.category {
         case .insufficient:
             return PlannedAction(
@@ -42,7 +47,7 @@ public enum ActionPlanner {
                     secondary: [],
                     rationale: "Optional paper trail: a formal CCPA notice sent to the sender's address."
                 )
-                return PlannedAction(
+                let base = PlannedAction(
                     kind: .oneClickUnsubscribe,
                     to: target,
                     subject: letter.subject,
@@ -51,8 +56,9 @@ public enum ActionPlanner {
                     secondary: [paperTrail],
                     rationale: "This mailing advertises RFC 8058 one-click unsubscribe: the machine-readable opt-out bulk senders must honor. POSTing to it is instant, and replying is unnecessary — no address-confirmation risk."
                 )
+                return escalatedIfNeeded(base, parsed: parsed, profile: profile, caseFile: caseFile)
             }
-            return PlannedAction(
+            let base = PlannedAction(
                 kind: .emailReply,
                 to: target,
                 subject: letter.subject,
@@ -69,10 +75,11 @@ public enum ActionPlanner {
                 )],
                 rationale: "List-managed sender without one-click support. A formal CCPA opt-out notice to the sender's address is the right paper trail."
             )
+            return escalatedIfNeeded(base, parsed: parsed, profile: profile, caseFile: caseFile)
 
         case .coldSpam:
             let letter = TemplateEngine.canSpamDemand(parsed: parsed, profile: profile)
-            return PlannedAction(
+            let base = PlannedAction(
                 kind: .emailReply,
                 to: replyTarget(parsed),
                 subject: letter.subject,
@@ -89,7 +96,34 @@ public enum ActionPlanner {
                 )],
                 rationale: "No list-management headers — likely outside CCPA coverage. A firm removal demand (CAN-SPAM, with CCPA opt-out language as backup) is the honest tool."
             )
+            return escalatedIfNeeded(base, parsed: parsed, profile: profile, caseFile: caseFile)
         }
+    }
+
+    /// If this sender already has letters on file, escalate: the follow-up
+    /// notice becomes the primary action (prior letter kept as an alternative),
+    /// because continued email after notice is exactly the violation pattern.
+    static func escalatedIfNeeded(
+        _ base: PlannedAction,
+        parsed: ParsedEmail,
+        profile: Profile,
+        caseFile: CaseFile?
+    ) -> PlannedAction {
+        guard let caseFile, !caseFile.letters.isEmpty else { return base }
+        let letter = TemplateEngine.followUpNotice(caseFile: caseFile, latestSpam: parsed, profile: profile)
+        let first = caseFile.letters.map(\.sentAt).min() ?? Date()
+        let df = DateFormatter()
+        df.dateStyle = .medium
+        df.timeStyle = .none
+        return PlannedAction(
+            kind: .emailReply,
+            to: replyTarget(parsed),
+            subject: letter.subject,
+            body: letter.body,
+            oneClickURL: nil,
+            secondary: [base] + base.secondary,
+            rationale: "Escalation: \(caseFile.letters.count) prior notice\(caseFile.letters.count == 1 ? "" : "s") on file for \(caseFile.senderDomain) (first sent \(df.string(from: first))), plus \(caseFile.spamSeenCount) spam sighting\(caseFile.spamSeenCount == 1 ? "" : "s") since. Continued email violates the CAN-SPAM 10-business-day rule and CCPA opt-out deadlines — this draft cites the full log and warns of AG/FTC complaints."
+        )
     }
 
     static func replyTarget(_ parsed: ParsedEmail) -> String {

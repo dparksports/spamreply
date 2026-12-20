@@ -21,6 +21,7 @@ public enum QueueError: LocalizedError, Sendable {
 public struct QueueProcessor: Sendable {
 
     public let store: Store
+    public let caseStore: CaseStore?
     public let mailer: MailSending
     public let poster: OneClickPosting
     public var limits: RateLimits
@@ -31,10 +32,12 @@ public struct QueueProcessor: Sendable {
         store: Store,
         mailer: MailSending,
         poster: OneClickPosting,
+        caseStore: CaseStore? = nil,
         limits: RateLimits = RateLimits(),
         undoWindow: TimeInterval = 600
     ) {
         self.store = store
+        self.caseStore = caseStore
         self.mailer = mailer
         self.poster = poster
         self.limits = limits
@@ -49,6 +52,8 @@ public struct QueueProcessor: Sendable {
         senderAddress: String,
         originalSubject: String,
         sendAt: Date? = nil,
+        spamMessageID: String? = nil,
+        spamDate: Date? = nil,
         now: Date = Date()
     ) async throws -> QueueItem {
         let kind: QueueItem.Kind
@@ -83,7 +88,9 @@ public struct QueueProcessor: Sendable {
             oneClickURL: action.oneClickURL,
             senderAddress: senderAddress,
             originalSubject: originalSubject,
-            status: .pending
+            status: .pending,
+            spamMessageID: spamMessageID,
+            spamDate: spamDate
         )
         await store.enqueue(item)
         return item
@@ -166,6 +173,20 @@ public struct QueueProcessor: Sendable {
                     outcome: "failed",
                     detail: error.localizedDescription
                 ))
+            }
+
+            // Archive every successful send into the sender's case file.
+            if item.status == .sent, let caseStore {
+                let record = LetterRecord(
+                    sentAt: now,
+                    kind: item.kind,
+                    to: item.to,
+                    subject: item.subject,
+                    body: item.body,
+                    originalSubject: item.originalSubject,
+                    spamMessageID: item.spamMessageID
+                )
+                _ = await caseStore.recordLetter(record, senderAddress: item.senderAddress)
             }
 
             await store.update(item)
