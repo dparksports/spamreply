@@ -13,13 +13,19 @@
 <p align="center">
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue"></a>
   <img alt="macOS 13+" src="https://img.shields.io/badge/macOS-13%2B-black">
-  <img alt="Swift" src="https://img.shields.io/badge/Swift-6.4%20toolchain-F05138">
-  <img alt="Tests" src="https://img.shields.io/badge/checks-131%20green-brightgreen">
+  <img alt="Swift" src="https://img.shields.io/badge/Swift%20tools-5.9-F05138">
 </p>
 
 <p align="center">
   <img src="Assets/infographic.png" width="820" alt="SpamReply pipeline: paste → classify → opt out → track">
 </p>
+
+## Get it
+
+Download `SpamReply-…-macos.zip` from the
+[latest release](https://github.com/dparksports/spamreply/releases/latest), unzip it, and drag
+**SpamReply.app** into Applications. Requires macOS 13+. The app is ad-hoc signed, so the first
+launch needs the usual right-click → **Open** confirmation.
 
 ## The pipeline
 
