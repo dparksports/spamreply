@@ -1,11 +1,30 @@
 import AppKit
 import SpamReplyCore
 
-// MARK: - Small UI helpers
+// MARK: - Layout primitives
+//
+// Every pane is a scrolling column of cards. Four rules keep text from
+// overlapping (each learned from a shipped bug):
+//   • the scrolled document is never pinned to the viewport — it takes its
+//     height from its content and scrolls
+//   • a card is a plain view: self-drawn chrome pinned to it, and a content
+//     column constrained by our own rules so the card always hugs its content
+//     (NSStackView's edge constraints are only soft, and NSBox pins its own
+//     height — neither can be trusted to size the card)
+//   • push buttons draw a bezel several points past the rect Auto Layout gives
+//     them, so rows give buttons extra room (`buttonSpacing`)
+//   • long text either wraps (full-width row) or truncates (inside a
+//     horizontal row) — nothing is left to overflow
+//
+// `SpamReply --layout-test` renders every pane and asserts all of this.
 
 @MainActor
 protocol RefreshablePane: NSViewController {
     func refresh()
+}
+
+extension NSEdgeInsets {
+    static var zero: NSEdgeInsets { NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 0) }
 }
 
 @MainActor
@@ -14,6 +33,60 @@ func makeLabel(_ text: String, size: CGFloat = 13, weight: NSFont.Weight = .regu
     label.font = .systemFont(ofSize: size, weight: weight)
     label.textColor = color
     return label
+}
+
+/// Multi-line label that wraps to whatever width Auto Layout gives it.
+@MainActor
+func makeWrappingLabel(_ text: String, size: CGFloat = 12, weight: NSFont.Weight = .regular, color: NSColor = .secondaryLabelColor) -> NSTextField {
+    let label = NSTextField(wrappingLabelWithString: text)
+    label.font = .systemFont(ofSize: size, weight: weight)
+    label.textColor = color
+    // Gives up width first, so it wraps instead of pushing neighbours around.
+    label.setContentCompressionResistancePriority(.init(249), for: .horizontal)
+    label.setContentHuggingPriority(.init(249), for: .horizontal)
+    return label
+}
+
+/// Single-line label that truncates (…) instead of overflowing its row.
+@MainActor
+func makeTruncatingLabel(_ text: String, size: CGFloat = 12, weight: NSFont.Weight = .regular, color: NSColor = .labelColor) -> NSTextField {
+    let label = makeLabel(text, size: size, weight: weight, color: color)
+    label.lineBreakMode = .byTruncatingTail
+    label.setContentCompressionResistancePriority(.init(249), for: .horizontal)
+    label.setContentHuggingPriority(.init(249), for: .horizontal)
+    return label
+}
+
+@MainActor
+func makeColumn(spacing: CGFloat, insets: NSEdgeInsets = .zero) -> NSStackView {
+    let stack = NSStackView()
+    stack.orientation = .vertical
+    stack.alignment = .leading
+    stack.spacing = spacing
+    stack.edgeInsets = insets
+    stack.detachesHiddenViews = true
+    return stack
+}
+
+@MainActor
+func makeRow(spacing: CGFloat, insets: NSEdgeInsets = .zero) -> NSStackView {
+    let stack = NSStackView()
+    stack.orientation = .horizontal
+    stack.alignment = .centerY
+    stack.spacing = spacing
+    stack.edgeInsets = insets
+    stack.detachesHiddenViews = true
+    return stack
+}
+
+/// Flexible filler for horizontal rows; never goes negative.
+@MainActor
+func hSpacer() -> NSView {
+    let view = NSView()
+    view.setContentHuggingPriority(.init(1), for: .horizontal)
+    view.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+    view.widthAnchor.constraint(greaterThanOrEqualToConstant: 0).isActive = true
+    return view
 }
 
 @MainActor
@@ -35,24 +108,37 @@ final class ClosureButton: NSButton {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 }
 
+/// A small colored badge. Its label is pinned with required constraints so the
+/// pill is always tall enough for its text (an NSStackView with edge insets let
+/// the text poke out above and below).
 @MainActor
-final class PillView: NSStackView {
+final class PillView: NSView {
+    private let color: NSColor
+
     init(text: String, color: NSColor) {
+        self.color = color
         super.init(frame: .zero)
-        orientation = .horizontal
-        spacing = 0
-        edgeInsets = NSEdgeInsets(top: 3, left: 10, bottom: 3, right: 10)
         let label = NSTextField(labelWithString: text)
         label.font = .systemFont(ofSize: 11, weight: .semibold)
         label.textColor = color
-        addArrangedSubview(label)
-        wantsLayer = true
-        layer?.backgroundColor = color.withAlphaComponent(0.18).cgColor
-        layer?.cornerRadius = 10
-        layer?.masksToBounds = true
+        label.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(label)
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            label.topAnchor.constraint(equalTo: topAnchor, constant: 3),
+            label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -3),
+        ])
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override var isOpaque: Bool { false }
+
+    override func draw(_ dirtyRect: NSRect) {
+        color.withAlphaComponent(0.18).setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: bounds.height / 2, yRadius: bounds.height / 2).fill()
+    }
 }
 
 @MainActor
@@ -107,7 +193,145 @@ final class DropScrollView: NSScrollView {
     }
 }
 
-/// Vertical scrolling pane helper: a pinned-width stack inside a scroll view.
+/// Card and row chrome: a rounded border, optionally a small title set into
+/// the top edge and a subtle fill.
+///
+/// Drawn by us rather than with NSBox: the stock box pins its own height to a
+/// frame-managed content view, which dragged every card down to a fraction of
+/// its content (the overlapping-rows bug).
+@MainActor
+final class CardChromeView: NSView {
+    var title = "" { didSet { needsDisplay = true } }
+    var fillColor: NSColor = .clear { didSet { needsDisplay = true } }
+
+    static let titleFont = NSFont.systemFont(ofSize: NSFont.smallSystemFontSize, weight: .semibold)
+    static let titleInsetX: CGFloat = 10
+    /// Gap between the title's bottom edge and where content may start.
+    static let titleGap: CGFloat = 8
+
+    override var isOpaque: Bool { false }
+    override func isAccessibilityElement() -> Bool { !title.isEmpty }
+    override func accessibilityLabel() -> String? { title }
+
+    private var textAttributes: [NSAttributedString.Key: Any] {
+        // The text background knocks out the border behind the title.
+        [.font: Self.titleFont, .foregroundColor: NSColor.secondaryLabelColor, .backgroundColor: NSColor.windowBackgroundColor]
+    }
+
+    /// The title text's rect in our coordinates (it straddles the top border).
+    var titleRect: NSRect {
+        guard !title.isEmpty else { return .zero }
+        let size = (title as NSString).size(withAttributes: textAttributes)
+        return NSRect(x: Self.titleInsetX, y: bounds.maxY - size.height / 2, width: size.width, height: size.height)
+    }
+
+    /// Distance from the top edge to where content may start.
+    static func contentInset(for title: String) -> CGFloat {
+        guard !title.isEmpty else { return 0 }
+        let height = (title as NSString).size(withAttributes: [.font: titleFont]).height
+        return height / 2 + titleGap
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        if fillColor != .clear {
+            let fill = NSBezierPath(roundedRect: bounds, xRadius: 6, yRadius: 6)
+            fillColor.setFill()
+            fill.fill()
+        }
+        let border = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 6, yRadius: 6)
+        border.lineWidth = 1
+        NSColor.separatorColor.setStroke()
+        border.stroke()
+        if !title.isEmpty {
+            (title as NSString).draw(at: titleRect.origin, withAttributes: textAttributes)
+        }
+    }
+}
+
+/// A titled card: chrome around a content column that *we* lay out, so the
+/// card's height always follows its content.
+@MainActor
+final class HostBox {
+    /// The view to add to the document stack.
+    let view = NSView()
+    let chrome = CardChromeView()
+    private var content: NSView?
+    private var constraints: [NSLayoutConstraint] = []
+
+    private static let insets = NSEdgeInsets(top: 0, left: 10, bottom: 10, right: 10)
+
+    init(title: String) {
+        chrome.title = title
+        view.addSubview(chrome)
+        chrome.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            chrome.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            chrome.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            chrome.topAnchor.constraint(equalTo: view.topAnchor),
+            chrome.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+        ])
+    }
+
+    var isHidden: Bool {
+        get { view.isHidden }
+        set { view.isHidden = newValue }
+    }
+
+    func set(_ newContent: NSView) {
+        constraints.forEach { $0.isActive = false }
+        content?.removeFromSuperview()
+        content = newContent
+        view.addSubview(newContent)
+        newContent.translatesAutoresizingMaskIntoConstraints = false
+        let top = CardChromeView.contentInset(for: chrome.title)
+        constraints = [
+            newContent.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: Self.insets.left),
+            newContent.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -Self.insets.right),
+            newContent.topAnchor.constraint(equalTo: view.topAnchor, constant: top),
+            newContent.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -Self.insets.bottom),
+        ]
+        NSLayoutConstraint.activate(constraints)
+    }
+}
+
+/// A bordered container for list rows.
+@MainActor
+func makeRowCard(_ content: NSView) -> NSView {
+    let card = NSView()
+    let chrome = CardChromeView()
+    chrome.fillColor = NSColor.white.withAlphaComponent(0.06)
+    card.addSubview(chrome)
+    card.addSubview(content)
+    chrome.translatesAutoresizingMaskIntoConstraints = false
+    content.translatesAutoresizingMaskIntoConstraints = false
+    // A push button's bezel draws several points above and below the rect Auto
+    // Layout gives it, so a row with a button needs room for the bezel.
+    if containsButton(content) {
+        content.heightAnchor.constraint(greaterThanOrEqualToConstant: 28).isActive = true
+    }
+    NSLayoutConstraint.activate([
+        chrome.leadingAnchor.constraint(equalTo: card.leadingAnchor),
+        chrome.trailingAnchor.constraint(equalTo: card.trailingAnchor),
+        chrome.topAnchor.constraint(equalTo: card.topAnchor),
+        chrome.bottomAnchor.constraint(equalTo: card.bottomAnchor),
+        content.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 10),
+        content.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -10),
+        content.topAnchor.constraint(equalTo: card.topAnchor, constant: 7),
+        content.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -7),
+    ])
+    return card
+}
+
+private func containsButton(_ view: NSView) -> Bool {
+    view is NSButton || view.subviews.contains(where: containsButton)
+}
+
+/// Spacing for rows that hold push buttons: a button's bezel draws ~6pt past
+/// each side of the rect Auto Layout gives it, so neighbours need that room.
+private let buttonSpacing: CGFloat = 16
+
+/// A scrolling column of cards: the document stack takes its height from its
+/// content, so anything taller than the viewport scrolls.
 @MainActor
 class StackPane: NSViewController {
     let stack: NSStackView
@@ -141,50 +365,36 @@ class StackPane: NSViewController {
             paneScrollView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
             paneScrollView.topAnchor.constraint(equalTo: container.topAnchor),
             paneScrollView.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            // No bottom constraint on purpose: pinning the document to the
+            // clip view squeezed every card into the viewport and made rows
+            // overlap. Its height comes from its content.
             stack.leadingAnchor.constraint(equalTo: paneScrollView.contentView.leadingAnchor),
             stack.trailingAnchor.constraint(equalTo: paneScrollView.contentView.trailingAnchor),
             stack.topAnchor.constraint(equalTo: paneScrollView.contentView.topAnchor),
-            stack.bottomAnchor.constraint(equalTo: paneScrollView.contentView.bottomAnchor),
             stack.widthAnchor.constraint(equalTo: paneScrollView.contentView.widthAnchor),
         ])
         view = container
     }
 
-    /// Adds a subview stretched to the stack's content width.
-    func addFullWidth(_ v: NSView) {
-        stack.addArrangedSubview(v)
-        v.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            v.leadingAnchor.constraint(equalTo: stack.leadingAnchor, constant: stack.edgeInsets.left),
-            v.trailingAnchor.constraint(equalTo: stack.trailingAnchor, constant: -stack.edgeInsets.right),
-        ])
+    /// Adds a card (or any view) stretched to the document's full width.
+    func addFullWidth(_ view: NSView) {
+        stack.addArrangedSubview(view)
+        pinRow(view, inside: stack)
     }
 
-    /// Pins a row to the full width of an inner (horizontal) stack.
-    func pinRow(_ row: NSView, inside parent: NSStackView) {
-        row.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            row.leadingAnchor.constraint(equalTo: parent.leadingAnchor),
-            row.trailingAnchor.constraint(equalTo: parent.trailingAnchor),
-        ])
+    /// Adds a row to one of a card's inner columns, stretched to its full width.
+    func addRow(_ view: NSView, to column: NSStackView) {
+        column.addArrangedSubview(view)
+        pinRow(view, inside: column)
     }
 
-    /// Pins a stack to its NSBox content view edges.
-    func pinToBox(_ inner: NSStackView, box: NSBox) {
-        inner.translatesAutoresizingMaskIntoConstraints = false
+    /// Stretches `view` across `column`, honouring the column's edge insets.
+    func pinRow(_ view: NSView, inside column: NSStackView) {
+        view.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
-            inner.leadingAnchor.constraint(equalTo: box.contentView!.leadingAnchor),
-            inner.trailingAnchor.constraint(equalTo: box.contentView!.trailingAnchor),
-            inner.topAnchor.constraint(equalTo: box.contentView!.topAnchor),
-            inner.bottomAnchor.constraint(equalTo: box.contentView!.bottomAnchor),
+            view.leadingAnchor.constraint(equalTo: column.leadingAnchor, constant: column.edgeInsets.left),
+            view.trailingAnchor.constraint(equalTo: column.trailingAnchor, constant: -column.edgeInsets.right),
         ])
-    }
-
-    func hSpacer() -> NSView {
-        let v = NSView()
-        v.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        v.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        return v
     }
 }
 
@@ -200,9 +410,10 @@ final class DraftPane: StackPane, RefreshablePane, NSTextViewDelegate {
     private var analyzeButton: NSButton!
     private var clearButton: NSButton!
     private var hintLabel: NSTextField!
-    private var assessmentBox: NSBox!
-    private var planBox: NSBox!
 
+    private var assessmentCard: HostBox!
+    private var planCard: HostBox!
+    private var planHeader: NSStackView!
     private var segment: NSSegmentedControl!
     private var rationaleLabel: NSTextField!
     private var toField: NSTextField!
@@ -233,27 +444,16 @@ final class DraftPane: StackPane, RefreshablePane, NSTextViewDelegate {
     // MARK: Input card
 
     private func buildInputCard() {
-        let box = NSBox()
-        box.boxType = .primary
-        box.title = "1 · Paste the spam email"
+        let card = HostBox(title: "1 · Paste the spam email")
+        let inner = makeColumn(spacing: 8)
 
-        let inner = NSStackView()
-        inner.orientation = .vertical
-        inner.alignment = .leading
-        inner.spacing = 8
-        inner.edgeInsets = NSEdgeInsets(top: 4, left: 8, bottom: 8, right: 8)
-        inner.detachesHiddenViews = true
-
-        let header = NSStackView()
-        header.orientation = .horizontal
-        header.spacing = 8
-        hintLabel = makeLabel("Full headers, an .eml file, or just the rendered text — paste with ⌘V, the button, or drop a file.", size: 12, color: .secondaryLabelColor)
-        hintLabel.lineBreakMode = .byWordWrapping
+        let header = makeRow(spacing: 8)
+        hintLabel = makeWrappingLabel("Full headers, an .eml file, or just the rendered text — paste with ⌘V, the button, or drop a file.")
         header.addArrangedSubview(hintLabel)
         header.addArrangedSubview(hSpacer())
         header.addArrangedSubview(ClosureButton(title: "Profile…") { [weak self] in self?.onShowProfile?() })
-        inner.addArrangedSubview(header)
-        pinRow(header, inside: inner)
+        addRow(header, to: inner)
+        inner.setCustomSpacing(12, after: header)
 
         let (scroll, tv) = makeTextView(font: .monospacedSystemFont(ofSize: 12, weight: .regular), height: 150)
         inputScroll = scroll
@@ -262,30 +462,31 @@ final class DraftPane: StackPane, RefreshablePane, NSTextViewDelegate {
         inputScroll.onDropText = { [weak self] text in
             self?.app.setInput(text)
         }
-        inner.addArrangedSubview(scroll)
-        pinRow(scroll, inside: inner)
+        addRow(scroll, to: inner)
 
-        let row = NSStackView()
-        row.orientation = .horizontal
-        row.spacing = 8
-        row.addArrangedSubview(ClosureButton(title: "Paste from Clipboard") { [weak self] in self?.app.pasteFromClipboard() })
-        row.addArrangedSubview(ClosureButton(title: "Sample: Newsletter") { [weak self] in self?.app.loadSample(Samples.newsletter, name: "newsletter") })
-        row.addArrangedSubview(ClosureButton(title: "Sample: Phishing") { [weak self] in self?.app.loadSample(Samples.phishing, name: "phishing") })
-        row.addArrangedSubview(ClosureButton(title: "Sample: Cold Spam") { [weak self] in self?.app.loadSample(Samples.coldSpam, name: "cold spam") })
-        row.addArrangedSubview(hSpacer())
+        let actions = makeRow(spacing: buttonSpacing)
+        actions.addArrangedSubview(ClosureButton(title: "Paste from Clipboard") { [weak self] in self?.app.pasteFromClipboard() })
+        actions.addArrangedSubview(hSpacer())
         analyzeButton = ClosureButton(title: "Analyze", small: false) { [weak self] in self?.analyze() }
         clearButton = ClosureButton(title: "Clear") { [weak self] in self?.app.clearAll() }
-        row.addArrangedSubview(analyzeButton)
-        row.addArrangedSubview(clearButton)
-        inner.addArrangedSubview(row)
-        pinRow(row, inside: inner)
+        actions.addArrangedSubview(analyzeButton)
+        actions.addArrangedSubview(clearButton)
+        addRow(actions, to: inner)
+        inner.setCustomSpacing(14, after: actions)
 
-        box.contentView = inner
-        addFullWidth(box)
+        let samples = makeRow(spacing: buttonSpacing)
+        samples.addArrangedSubview(ClosureButton(title: "Sample: Newsletter") { [weak self] in self?.app.loadSample(Samples.newsletter, name: "newsletter") })
+        samples.addArrangedSubview(ClosureButton(title: "Sample: Phishing") { [weak self] in self?.app.loadSample(Samples.phishing, name: "phishing") })
+        samples.addArrangedSubview(ClosureButton(title: "Sample: Cold Spam") { [weak self] in self?.app.loadSample(Samples.coldSpam, name: "cold spam") })
+        samples.addArrangedSubview(hSpacer())
+        addRow(samples, to: inner)
+
+        card.set(inner)
+        addFullWidth(card.view)
     }
 
     /// NSTextViewDelegate: the editor is a live source of truth. A paste-sized
-    /// insertion auto-analyzes; small edits just light up the buttons.
+    /// insertion auto-analyzes; smaller edits just enable the buttons.
     nonisolated func textDidChange(_ notification: Notification) {
         guard let textView = notification.object as? NSTextView else { return }
         Task { @MainActor [weak self] in
@@ -297,11 +498,11 @@ final class DraftPane: StackPane, RefreshablePane, NSTextViewDelegate {
         let previous = app.rawInput
         app.rawInput = text
         let delta = text.count - previous.count
-        let becameEmpty = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        analyzeButton.isHidden = becameEmpty
-        clearButton.isHidden = becameEmpty
-        hintLabel.isHidden = !becameEmpty
-        if !becameEmpty && delta >= 20 {
+        let isEmpty = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        analyzeButton.isEnabled = !isEmpty
+        clearButton.isEnabled = !isEmpty
+        hintLabel.isHidden = !isEmpty
+        if !isEmpty && delta >= 20 {
             app.parseAndPlan()
         }
     }
@@ -314,37 +515,27 @@ final class DraftPane: StackPane, RefreshablePane, NSTextViewDelegate {
     // MARK: Assessment card
 
     private func buildAssessmentCard() {
-        assessmentBox = NSBox()
-        assessmentBox.boxType = .primary
-        assessmentBox.title = "2 · Assessment"
-        assessmentBox.isHidden = true
-        addFullWidth(assessmentBox)
+        assessmentCard = HostBox(title: "2 · Assessment")
+        assessmentCard.isHidden = true
+        addFullWidth(assessmentCard.view)
     }
 
     private func rebuildAssessment() {
         guard let a = app.assessment, let p = app.parsed else {
-            assessmentBox.isHidden = true
+            assessmentCard.isHidden = true
             return
         }
-        assessmentBox.isHidden = false
 
-        let inner = NSStackView()
-        inner.orientation = .vertical
-        inner.alignment = .leading
-        inner.spacing = 8
-        inner.edgeInsets = NSEdgeInsets(top: 4, left: 8, bottom: 8, right: 8)
+        let inner = makeColumn(spacing: 8)
 
-        let header = NSStackView()
-        header.orientation = .horizontal
-        header.spacing = 12
+        let header = makeRow(spacing: 12)
         header.addArrangedSubview(PillView(text: a.category.displayName, color: pillColor(a.category)))
         header.addArrangedSubview(hSpacer())
         header.addArrangedSubview(makeLabel("Spoof", size: 12, color: .secondaryLabelColor))
         header.addArrangedSubview(makeLabel("\(a.spoofScore)", size: 12, weight: .semibold, color: scoreColor(a.spoofScore)))
         header.addArrangedSubview(makeLabel("Phish", size: 12, color: .secondaryLabelColor))
         header.addArrangedSubview(makeLabel("\(a.phishingScore)", size: 12, weight: .semibold, color: scoreColor(a.phishingScore)))
-        inner.addArrangedSubview(header)
-        pinRow(header, inside: inner)
+        addRow(header, to: inner)
 
         var rows: [(String, String)] = []
         if let name = p.fromName, let addr = p.fromAddress {
@@ -370,44 +561,37 @@ final class DraftPane: StackPane, RefreshablePane, NSTextViewDelegate {
             rows.append(("Note", "Pasted text had no headers — analysis is best-effort."))
         }
         for (key, value) in rows {
-            let row = NSStackView()
-            row.orientation = .horizontal
-            row.spacing = 10
-            let keyLabel = makeLabel(key, size: 12, color: .secondaryLabelColor)
-            keyLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
-            let keyWidth = keyLabel.widthAnchor.constraint(equalToConstant: 82)
-            let value = makeLabel(value, size: 12)
-            value.lineBreakMode = .byWordWrapping
-            value.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-            row.addArrangedSubview(keyLabel)
-            row.addArrangedSubview(value)
-            inner.addArrangedSubview(row)
-            pinRow(row, inside: inner)
-            keyLabel.translatesAutoresizingMaskIntoConstraints = false
-            NSLayoutConstraint.activate([keyWidth])
+            addRow(keyValueRow(key, value), to: inner)
         }
 
         if !a.reasons.isEmpty {
-            let title = makeLabel("\(a.reasons.count) signal\(a.reasons.count == 1 ? "" : "s")", size: 12, weight: .semibold, color: .secondaryLabelColor)
-            inner.addArrangedSubview(title)
+            inner.addArrangedSubview(makeLabel("\(a.reasons.count) signal\(a.reasons.count == 1 ? "" : "s")", size: 12, weight: .semibold, color: .secondaryLabelColor))
             for reason in a.reasons {
-                let row = NSStackView()
-                row.orientation = .horizontal
-                row.spacing = 8
+                let row = makeRow(spacing: 8)
                 row.alignment = .firstBaseline
-                let dot = makeLabel("•", size: 10, color: .tertiaryLabelColor)
-                let text = makeLabel(reason, size: 12, color: .secondaryLabelColor)
-                text.lineBreakMode = .byWordWrapping
-                text.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-                row.addArrangedSubview(dot)
-                row.addArrangedSubview(text)
-                inner.addArrangedSubview(row)
-                pinRow(row, inside: inner)
+                row.addArrangedSubview(makeLabel("•", size: 10, color: .tertiaryLabelColor))
+                row.addArrangedSubview(makeWrappingLabel(reason))
+                addRow(row, to: inner)
             }
         }
 
-        assessmentBox.contentView = inner
-        pinToBox(inner, box: assessmentBox)
+        assessmentCard.set(inner)
+        assessmentCard.isHidden = false
+    }
+
+    /// `key … value` row; the value wraps onto further lines when long.
+    private func keyValueRow(_ key: String, _ value: String) -> NSStackView {
+        let row = makeRow(spacing: 10)
+        row.alignment = .firstBaseline
+        let keyLabel = makeLabel(key, size: 12, color: .secondaryLabelColor)
+        keyLabel.alignment = .right
+        keyLabel.translatesAutoresizingMaskIntoConstraints = false
+        keyLabel.widthAnchor.constraint(equalToConstant: 82).isActive = true
+        let valueLabel = makeWrappingLabel(value, color: .labelColor)
+        valueLabel.isSelectable = true
+        row.addArrangedSubview(keyLabel)
+        row.addArrangedSubview(valueLabel)
+        return row
     }
 
     private func pillColor(_ category: EmailCategory) -> NSColor {
@@ -428,108 +612,77 @@ final class DraftPane: StackPane, RefreshablePane, NSTextViewDelegate {
     // MARK: Plan card
 
     private func buildPlanCard() {
-        planBox = NSBox()
-        planBox.boxType = .primary
-        planBox.title = "3 · Action"
-        planBox.isHidden = true
+        planCard = HostBox(title: "3 · Action")
+        planCard.isHidden = true
+        let inner = makeColumn(spacing: 8)
 
-        let inner = NSStackView()
-        inner.orientation = .vertical
-        inner.alignment = .leading
-        inner.spacing = 8
-        inner.edgeInsets = NSEdgeInsets(top: 4, left: 8, bottom: 8, right: 8)
-        inner.detachesHiddenViews = true
-
-        let header = NSStackView()
-        header.orientation = .horizontal
-        header.spacing = 10
+        planHeader = makeRow(spacing: 10)
         segment = NSSegmentedControl(labels: ["Recommended", "Alternative"], trackingMode: .selectOne, target: self, action: #selector(segmentChanged(_:)))
         segment.selectedSegment = 0
-        header.addArrangedSubview(segment!)
-        header.addArrangedSubview(hSpacer())
-        inner.addArrangedSubview(header)
-        pinRow(header, inside: inner)
+        planHeader.addArrangedSubview(segment)
+        planHeader.addArrangedSubview(hSpacer())
+        addRow(planHeader, to: inner)
 
-        rationaleLabel = makeLabel("", size: 12, color: .secondaryLabelColor)
-        rationaleLabel.lineBreakMode = .byWordWrapping
-        inner.addArrangedSubview(rationaleLabel)
-        pinRow(rationaleLabel, inside: inner)
+        rationaleLabel = makeWrappingLabel("")
+        addRow(rationaleLabel, to: inner)
 
-        let toRow = NSStackView()
-        toRow.orientation = .horizontal
-        toRow.spacing = 8
-        toRow.addArrangedSubview(widthPinned(makeLabel("To", size: 12, color: .secondaryLabelColor), width: 58, align: .right))
+        let toRow = makeRow(spacing: 8)
+        toRow.addArrangedSubview(fieldLabel("To"))
         toField = NSTextField()
         toField.font = .systemFont(ofSize: 13)
+        toField.placeholderString = "recipient"
         toRow.addArrangedSubview(toField)
-        inner.addArrangedSubview(toRow)
-        pinRow(toRow, inside: inner)
-        toField.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            toField.leadingAnchor.constraint(equalTo: toRow.leadingAnchor, constant: 66),
-            toField.trailingAnchor.constraint(equalTo: toRow.trailingAnchor),
-        ])
+        addRow(toRow, to: inner)
 
-        let subjectRow = NSStackView()
-        subjectRow.orientation = .horizontal
-        subjectRow.spacing = 8
-        subjectRow.addArrangedSubview(widthPinned(makeLabel("Subject", size: 12, color: .secondaryLabelColor), width: 58, align: .right))
+        let subjectRow = makeRow(spacing: 8)
+        subjectRow.addArrangedSubview(fieldLabel("Subject"))
         subjectField = NSTextField()
         subjectField.font = .systemFont(ofSize: 13)
+        subjectField.placeholderString = "subject"
         subjectRow.addArrangedSubview(subjectField)
-        inner.addArrangedSubview(subjectRow)
-        pinRow(subjectRow, inside: inner)
-        subjectField.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            subjectField.leadingAnchor.constraint(equalTo: subjectRow.leadingAnchor, constant: 66),
-            subjectField.trailingAnchor.constraint(equalTo: subjectRow.trailingAnchor),
-        ])
+        addRow(subjectRow, to: inner)
 
-        let bodyRow = NSStackView()
-        bodyRow.orientation = .horizontal
+        let bodyRow = makeRow(spacing: 8)
         bodyRow.alignment = .top
-        bodyRow.spacing = 8
-        let bodyLabel = widthPinned(makeLabel("Body", size: 12, color: .secondaryLabelColor), width: 58, align: .left)
-        bodyRow.addArrangedSubview(bodyLabel)
+        bodyRow.addArrangedSubview(fieldLabel("Body", align: .left))
         let (bodyScroll, tv) = makeTextView(font: .monospacedSystemFont(ofSize: 12, weight: .regular), height: 250)
         bodyText = tv
         bodyRow.addArrangedSubview(bodyScroll)
-        inner.addArrangedSubview(bodyRow)
-        pinRow(bodyRow, inside: inner)
+        addRow(bodyRow, to: inner)
 
-        let buttons = NSStackView()
-        buttons.orientation = .horizontal
-        buttons.spacing = 8
-        buttons.addArrangedSubview(ClosureButton(title: "Copy All") { [weak self] in self?.pushFields(); self?.app.copyAll() })
-        buttons.addArrangedSubview(ClosureButton(title: "Copy Body") { [weak self] in self?.pushFields(); self?.app.copyBodyOnly() })
-        buttons.addArrangedSubview(ClosureButton(title: "Open in Mail") { [weak self] in self?.pushFields(); self?.app.openMailCompose() })
-        buttons.addArrangedSubview(ClosureButton(title: "Gmail Compose") { [weak self] in self?.pushFields(); self?.app.openGmailCompose() })
+        let compose = makeRow(spacing: buttonSpacing)
+        compose.addArrangedSubview(ClosureButton(title: "Copy All") { [weak self] in self?.pushFields(); self?.app.copyAll() })
+        compose.addArrangedSubview(ClosureButton(title: "Copy Body") { [weak self] in self?.pushFields(); self?.app.copyBodyOnly() })
+        compose.addArrangedSubview(ClosureButton(title: "Open in Mail") { [weak self] in self?.pushFields(); self?.app.openMailCompose() })
+        compose.addArrangedSubview(ClosureButton(title: "Gmail Compose") { [weak self] in self?.pushFields(); self?.app.openGmailCompose() })
+        compose.addArrangedSubview(hSpacer())
+        addRow(compose, to: inner)
+        inner.setCustomSpacing(14, after: compose)
+
+        let send = makeRow(spacing: buttonSpacing)
         oneClickButton = ClosureButton(title: "Unsubscribe Now (One-Click)") { [weak self] in self?.pushFields(); self?.app.runOneClickNow() }
-        buttons.addArrangedSubview(oneClickButton)
         outboxButton = ClosureButton(title: "Add to Outbox") { [weak self] in self?.pushFields(); self?.app.enqueueCurrent() }
-        buttons.addArrangedSubview(outboxButton)
-        inner.addArrangedSubview(buttons)
+        send.addArrangedSubview(oneClickButton)
+        send.addArrangedSubview(outboxButton)
+        send.addArrangedSubview(hSpacer())
+        addRow(send, to: inner)
 
-        let footer = makeLabel("Outbox sends after a 10-minute undo window, through your Mail.app accounts, with daily rate limits.", size: 11, color: .tertiaryLabelColor)
-        footer.lineBreakMode = .byWordWrapping
-        inner.addArrangedSubview(footer)
-        pinRow(footer, inside: inner)
+        addRow(makeWrappingLabel("Outbox sends after a 10-minute undo window, through your Mail.app accounts, with daily rate limits.", size: 11, color: .tertiaryLabelColor), to: inner)
 
-        planBox.contentView = inner
-        pinToBox(inner, box: planBox)
-        addFullWidth(planBox)
+        planCard.set(inner)
+        addFullWidth(planCard.view)
     }
 
-    private func widthPinned(_ label: NSTextField, width: CGFloat, align: NSTextAlignment) -> NSTextField {
+    private func fieldLabel(_ key: String, align: NSTextAlignment = .right) -> NSTextField {
+        let label = makeLabel(key, size: 12, color: .secondaryLabelColor)
         label.alignment = align
         label.translatesAutoresizingMaskIntoConstraints = false
-        label.widthAnchor.constraint(equalToConstant: width).isActive = true
+        label.widthAnchor.constraint(equalToConstant: 58).isActive = true
         return label
     }
 
     private func buildStatus() {
-        statusLabel = makeLabel("", size: 12, color: .secondaryLabelColor)
-        statusLabel.lineBreakMode = .byWordWrapping
+        statusLabel = makeWrappingLabel("")
         statusLabel.isHidden = true
         addFullWidth(statusLabel)
     }
@@ -549,17 +702,15 @@ final class DraftPane: StackPane, RefreshablePane, NSTextViewDelegate {
             inputText.string = app.rawInput
         }
         let hasInput = !inputText.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        analyzeButton.isHidden = !hasInput
-        clearButton.isHidden = !hasInput
+        analyzeButton.isEnabled = hasInput
+        clearButton.isEnabled = hasInput
         hintLabel.isHidden = hasInput
 
         rebuildAssessment()
-        planBox.isHidden = app.plan == nil
+        planCard.isHidden = app.plan == nil
 
-        if let plan = app.plan, !plan.secondary.isEmpty {
-            segment.isHidden = false
-        } else {
-            segment.isHidden = true
+        if let plan = app.plan {
+            planHeader.isHidden = plan.secondary.isEmpty
         }
 
         if app.applyVersion != lastApplyVersion {
@@ -576,7 +727,7 @@ final class DraftPane: StackPane, RefreshablePane, NSTextViewDelegate {
         outboxButton.isHidden = !(active?.kind == .emailReply || active?.kind == .phishingReport)
 
         statusLabel.stringValue = app.statusMessage ?? ""
-        statusLabel.isHidden = (app.statusMessage?.isEmpty ?? true)
+        statusLabel.isHidden = (app.statusMessage ?? "").isEmpty
     }
 }
 
@@ -585,8 +736,7 @@ final class DraftPane: StackPane, RefreshablePane, NSTextViewDelegate {
 @MainActor
 final class OutboxPane: StackPane, RefreshablePane {
     private let app: AppState
-    private var rowsBox: NSBox!
-    private var rowsStack: NSStackView!
+    private var listCard: HostBox!
     private var countdowns: [(NSTextField, Date)] = []
     private var ticker: Timer?
 
@@ -599,18 +749,9 @@ final class OutboxPane: StackPane, RefreshablePane {
 
     override func loadView() {
         super.loadView()
-        addFullWidth(makeLabel("Pending actions send when the undo window closes. Cancel any time before then.", size: 12, color: .secondaryLabelColor))
-
-        rowsBox = NSBox()
-        rowsBox.boxType = .primary
-        rowsBox.title = "Queue"
-        rowsStack = NSStackView()
-        rowsStack.orientation = .vertical
-        rowsStack.alignment = .leading
-        rowsStack.spacing = 8
-        rowsStack.edgeInsets = NSEdgeInsets(top: 6, left: 10, bottom: 10, right: 10)
-        rowsBox.contentView = rowsStack
-        addFullWidth(rowsBox)
+        addFullWidth(makeWrappingLabel("Pending actions send when the undo window closes. Cancel any time before then."))
+        listCard = HostBox(title: "Queue")
+        addFullWidth(listCard.view)
 
         ticker = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in self?.tickCountdowns() }
@@ -624,63 +765,54 @@ final class OutboxPane: StackPane, RefreshablePane {
 
     private func tickCountdowns() {
         for (label, sendAt) in countdowns {
-            let seconds = Int(sendAt.timeIntervalSinceNow)
-            label.stringValue = seconds > 0
-                ? "sends in \(seconds / 60):\(String(format: "%02d", max(0, seconds) % 60))"
-                : "sending…"
-            label.textColor = seconds > 0 ? .systemOrange : .systemGreen
+            label.stringValue = Self.countdownText(until: sendAt)
+            label.textColor = sendAt > Date() ? .systemOrange : .systemGreen
         }
+    }
+
+    static func countdownText(until sendAt: Date) -> String {
+        let seconds = max(0, Int(sendAt.timeIntervalSinceNow.rounded(.up)))
+        return seconds > 0 ? "sends in \(seconds / 60):\(String(format: "%02d", seconds % 60))" : "sending…"
     }
 
     func refresh() {
         countdowns.removeAll()
-        rowsStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        let column = makeColumn(spacing: 8)
 
         let pending = app.queue.filter { $0.status == .pending }
         let finished = app.queue.filter { $0.status != .pending }.reversed()
 
         if pending.isEmpty {
-            rowsStack.addArrangedSubview(makeLabel("Nothing pending. Queued actions appear here with a 10-minute undo window.", size: 12, color: .secondaryLabelColor))
+            addRow(makeWrappingLabel("Nothing pending. Queued actions appear here with a 10-minute undo window."), to: column)
         }
         for item in pending {
-            rowsStack.addArrangedSubview(row(item, pending: true))
+            addRow(row(item), to: column)
         }
         if !finished.isEmpty {
-            let header = makeLabel("Processed / cancelled", size: 12, weight: .semibold, color: .secondaryLabelColor)
-            rowsStack.addArrangedSubview(header)
+            column.addArrangedSubview(makeLabel("Processed / cancelled", size: 12, weight: .semibold, color: .secondaryLabelColor))
             for item in finished {
-                rowsStack.addArrangedSubview(row(item, pending: false))
+                addRow(row(item), to: column)
             }
         }
-        pinToBox(rowsStack, box: rowsBox)
+        listCard.set(column)
+        tickCountdowns()
     }
 
-    private func row(_ item: QueueItem, pending: Bool) -> NSView {
-        let box = NSBox()
-        box.boxType = .secondary
+    private func row(_ item: QueueItem) -> NSView {
+        let row = makeRow(spacing: 12)
 
-        let row = NSStackView()
-        row.orientation = .horizontal
-        row.spacing = 10
-        row.alignment = .top
-        row.edgeInsets = NSEdgeInsets(top: 4, left: 4, bottom: 4, right: 4)
+        let info = makeColumn(spacing: 3)
+        info.setContentCompressionResistancePriority(.init(249), for: .horizontal)
+        info.setContentHuggingPriority(.init(249), for: .horizontal)
+        addRow(makeTruncatingLabel(item.senderAddress.isEmpty ? item.to : item.senderAddress, size: 13, weight: .semibold), to: info)
 
-        let info = NSStackView()
-        info.orientation = .vertical
-        info.alignment = .leading
-        info.spacing = 3
-        let title = makeLabel(item.senderAddress.isEmpty ? item.to : item.senderAddress, size: 13, weight: .semibold)
-        let kindRow = NSStackView()
-        kindRow.orientation = .horizontal
-        kindRow.spacing = 8
+        let kindRow = makeRow(spacing: 8)
         kindRow.addArrangedSubview(PillView(text: kindLabel(item.kind), color: .secondaryLabelColor))
-        kindRow.addArrangedSubview(makeLabel(item.subject.isEmpty ? "(no subject)" : item.subject, size: 12, color: .secondaryLabelColor))
-        info.addArrangedSubview(title)
-        info.addArrangedSubview(kindRow)
+        kindRow.addArrangedSubview(makeTruncatingLabel(item.subject.isEmpty ? "(no subject)" : item.subject, color: .secondaryLabelColor))
+        addRow(kindRow, to: info)
+
         if let error = item.lastError, item.status == .failed {
-            let err = makeLabel(error, size: 11, color: .systemRed)
-            err.lineBreakMode = .byWordWrapping
-            info.addArrangedSubview(err)
+            addRow(makeWrappingLabel(error, size: 11, color: .systemRed), to: info)
         }
         row.addArrangedSubview(info)
 
@@ -688,17 +820,13 @@ final class OutboxPane: StackPane, RefreshablePane {
         row.addArrangedSubview(status)
         if item.status == .pending {
             countdowns.append((status, item.sendAt))
-        }
-
-        if item.status == .pending {
             row.addArrangedSubview(ClosureButton(title: "Cancel") { [weak self] in self?.app.cancel(item: item) })
         }
         if item.status == .failed {
             row.addArrangedSubview(ClosureButton(title: "Copy & Send Manually") { [weak self] in self?.app.copyItem(item) })
         }
 
-        box.contentView = row
-        return box
+        return makeRowCard(row)
     }
 
     private func kindLabel(_ kind: QueueItem.Kind) -> String {
@@ -711,9 +839,7 @@ final class OutboxPane: StackPane, RefreshablePane {
 
     private func statusText(_ item: QueueItem) -> String {
         switch item.status {
-        case .pending:
-            let seconds = max(0, Int(item.sendAt.timeIntervalSinceNow))
-            return seconds > 0 ? "sends in \(seconds / 60):\(String(format: "%02d", seconds % 60))" : "sending…"
+        case .pending: return Self.countdownText(until: item.sendAt)
         case .sent: return item.kind == .oneClickUnsubscribe ? "✓ unsubscribed" : "✓ sent"
         case .failed: return "failed"
         case .cancelled: return "cancelled"
@@ -735,8 +861,8 @@ final class OutboxPane: StackPane, RefreshablePane {
 @MainActor
 final class HistoryPane: StackPane, RefreshablePane {
     private let app: AppState
-    private var rowsBox: NSBox!
-    private var rowsStack: NSStackView!
+    private var listCard: HostBox!
+    private let dateColumn = DateFormatter()
 
     init(app: AppState) {
         self.app = app
@@ -747,71 +873,53 @@ final class HistoryPane: StackPane, RefreshablePane {
 
     override func loadView() {
         super.loadView()
-        rowsBox = NSBox()
-        rowsBox.boxType = .primary
-        rowsBox.title = "Action log"
-        rowsStack = NSStackView()
-        rowsStack.orientation = .vertical
-        rowsStack.alignment = .leading
-        rowsStack.spacing = 10
-        rowsStack.edgeInsets = NSEdgeInsets(top: 6, left: 10, bottom: 10, right: 10)
-        rowsBox.contentView = rowsStack
-        addFullWidth(rowsBox)
+        dateColumn.dateStyle = .medium
+        dateColumn.timeStyle = .short
+        listCard = HostBox(title: "Action log")
+        addFullWidth(listCard.view)
         refresh()
     }
 
     func refresh() {
-        rowsStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        let column = makeColumn(spacing: 10)
 
         if app.history.isEmpty {
-            rowsStack.addArrangedSubview(makeLabel("No actions yet. Everything you send or unsubscribe shows up here with the CCPA response clocks.", size: 12, color: .secondaryLabelColor))
+            addRow(makeWrappingLabel("No actions yet. Everything you send or unsubscribe shows up here with the CCPA response clocks."), to: column)
         }
-        let df = DateFormatter()
-        df.dateStyle = .medium
-        df.timeStyle = .short
-
         for entry in app.history {
-            let row = NSStackView()
-            row.orientation = .horizontal
-            row.spacing = 12
-            row.alignment = .top
-
-            let info = NSStackView()
-            info.orientation = .vertical
-            info.alignment = .leading
-            info.spacing = 3
-            let kindRow = NSStackView()
-            kindRow.orientation = .horizontal
-            kindRow.spacing = 8
-            kindRow.addArrangedSubview(makeLabel(entry.senderAddress.isEmpty ? "—" : entry.senderAddress, size: 13, weight: .semibold))
-            kindRow.addArrangedSubview(PillView(text: kindLabel(entry.kind), color: .secondaryLabelColor))
-            info.addArrangedSubview(kindRow)
-            if !entry.originalSubject.isEmpty {
-                info.addArrangedSubview(makeLabel("Re: \(entry.originalSubject)", size: 12, color: .secondaryLabelColor))
-            }
-            if let detail = entry.detail, !detail.isEmpty {
-                info.addArrangedSubview(makeLabel(detail, size: 11, color: .tertiaryLabelColor))
-            }
-            row.addArrangedSubview(info)
-
-            let spacer = NSView()
-            spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-            row.addArrangedSubview(spacer)
-
-            let right = NSStackView()
-            right.orientation = .vertical
-            right.alignment = .trailing
-            right.spacing = 4
-            right.addArrangedSubview(makeLabel(df.string(from: entry.date), size: 11, color: .secondaryLabelColor))
-            right.addArrangedSubview(followUpBadge(entry))
-            row.addArrangedSubview(right)
-
-            let box = NSBox()
-            box.boxType = .secondary
-            box.contentView = row
-            rowsStack.addArrangedSubview(box)
-            pinRow(box, inside: rowsStack)
+            addRow(row(entry), to: column)
         }
+        listCard.set(column)
+    }
+
+    private func row(_ entry: HistoryEntry) -> NSView {
+        let row = makeRow(spacing: 12)
+
+        let info = makeColumn(spacing: 3)
+        info.setContentCompressionResistancePriority(.init(249), for: .horizontal)
+        info.setContentHuggingPriority(.init(249), for: .horizontal)
+
+        let kindRow = makeRow(spacing: 8)
+        kindRow.addArrangedSubview(makeTruncatingLabel(entry.senderAddress.isEmpty ? "—" : entry.senderAddress, size: 13, weight: .semibold))
+        kindRow.addArrangedSubview(PillView(text: kindLabel(entry.kind), color: .secondaryLabelColor))
+        addRow(kindRow, to: info)
+
+        if !entry.originalSubject.isEmpty {
+            addRow(makeTruncatingLabel("Re: \(entry.originalSubject)"), to: info)
+        }
+        if let detail = entry.detail, !detail.isEmpty {
+            addRow(makeWrappingLabel(detail, size: 11, color: .tertiaryLabelColor), to: info)
+        }
+        row.addArrangedSubview(info)
+        row.addArrangedSubview(hSpacer())
+
+        let trailing = makeColumn(spacing: 4)
+        trailing.alignment = .trailing
+        trailing.addArrangedSubview(makeLabel(dateColumn.string(from: entry.date), size: 11, color: .secondaryLabelColor))
+        trailing.addArrangedSubview(followUpBadge(entry))
+        row.addArrangedSubview(trailing)
+
+        return makeRowCard(row)
     }
 
     private func kindLabel(_ kind: QueueItem.Kind) -> String {
@@ -851,10 +959,8 @@ final class HistoryPane: StackPane, RefreshablePane {
 @MainActor
 final class CasesPane: StackPane, RefreshablePane {
     private let app: AppState
-    private var listBox: NSBox!
-    private var listStack: NSStackView!
-    private var detailBox: NSBox!
-    private var detailStack: NSStackView!
+    private var listCard: HostBox!
+    private var detailCard: HostBox!
     private var selectedCaseID: UUID?
     private var notesEditor: NSTextView?
     private var notesCaseID: UUID?
@@ -872,31 +978,12 @@ final class CasesPane: StackPane, RefreshablePane {
         dateColumn.dateStyle = .medium
         dateColumn.timeStyle = .none
 
-        addFullWidth(makeLabel("Case files archive every letter you've sent, grouped by sender domain. When a spammer keeps emailing, the log powers escalation letters, regulator complaints, and exports.", size: 12, color: .secondaryLabelColor))
-
-        listBox = NSBox()
-        listBox.boxType = .primary
-        listBox.title = "Case files"
-        listStack = NSStackView()
-        listStack.orientation = .vertical
-        listStack.alignment = .leading
-        listStack.spacing = 8
-        listStack.edgeInsets = NSEdgeInsets(top: 6, left: 10, bottom: 10, right: 10)
-        listBox.contentView = listStack
-        addFullWidth(listBox)
-
-        detailBox = NSBox()
-        detailBox.boxType = .primary
-        detailBox.title = "Case detail"
-        detailStack = NSStackView()
-        detailStack.orientation = .vertical
-        detailStack.alignment = .leading
-        detailStack.spacing = 8
-        detailStack.edgeInsets = NSEdgeInsets(top: 6, left: 10, bottom: 10, right: 10)
-        detailBox.contentView = detailStack
-        detailBox.isHidden = true
-        addFullWidth(detailBox)
-
+        addFullWidth(makeWrappingLabel("Case files archive every letter you've sent, grouped by sender domain. When a spammer keeps emailing, the log powers escalation letters, regulator complaints, and exports."))
+        listCard = HostBox(title: "Case files")
+        addFullWidth(listCard.view)
+        detailCard = HostBox(title: "Case detail")
+        detailCard.isHidden = true
+        addFullWidth(detailCard.view)
         refresh()
     }
 
@@ -905,105 +992,108 @@ final class CasesPane: StackPane, RefreshablePane {
         rebuildDetail()
     }
 
+    func selectCase(_ id: UUID) {
+        selectedCaseID = id
+        if isViewLoaded {
+            rebuildDetail()
+        }
+    }
+
     // MARK: List
 
     private func rebuildList() {
-        listStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        let column = makeColumn(spacing: 8)
+
         if app.cases.isEmpty {
-            listStack.addArrangedSubview(makeLabel("No cases yet. After your first letter goes out, its sender gets a case file that tracks everything — and future spam from the same domain auto-escalates.", size: 12, color: .secondaryLabelColor))
+            addRow(makeWrappingLabel("No cases yet. After your first letter goes out, its sender gets a case file that tracks everything — and future spam from the same domain auto-escalates."), to: column)
         }
         for caseFile in app.cases {
-            let row = NSStackView()
-            row.orientation = .horizontal
-            row.spacing = 10
-            row.addArrangedSubview(makeLabel(caseFile.senderDomain, size: 13, weight: .semibold))
-            row.addArrangedSubview(makeLabel("\(caseFile.letters.count) letter\(caseFile.letters.count == 1 ? "" : "s") · \(caseFile.spamSeenCount) spam since", size: 12, color: .secondaryLabelColor))
+            let row = makeRow(spacing: 12)
+            row.addArrangedSubview(makeTruncatingLabel(caseFile.senderDomain, size: 13, weight: .semibold))
+            // The summary keeps its width; a long domain yields first.
+            let summary = makeLabel("\(caseFile.letters.count) letter\(caseFile.letters.count == 1 ? "" : "s") · \(caseFile.spamSeenCount) spam since", size: 12, color: .secondaryLabelColor)
+            summary.lineBreakMode = .byTruncatingTail
+            row.addArrangedSubview(summary)
             row.addArrangedSubview(hSpacer())
             row.addArrangedSubview(ClosureButton(title: "Open") { [weak self] in
-                self?.selectedCaseID = caseFile.id
-                self?.rebuildDetail()
+                self?.selectCase(caseFile.id)
             })
-            let box = NSBox()
-            box.boxType = .secondary
-            box.contentView = row
-            listStack.addArrangedSubview(box)
-            pinRow(box, inside: listStack)
+            addRow(makeRowCard(row), to: column)
         }
-        pinToBox(listStack, box: listBox)
+        listCard.set(column)
     }
 
     // MARK: Detail
 
     private func rebuildDetail() {
-        detailStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
-
         guard let id = selectedCaseID,
               let caseFile = app.cases.first(where: { $0.id == id }) else {
-            detailBox.isHidden = true
+            detailCard.isHidden = true
             return
         }
-        detailBox.isHidden = false
+        detailCard.isHidden = false
 
-        detailStack.addArrangedSubview(ClosureButton(title: "← All cases") { [weak self] in
+        let column = makeColumn(spacing: 8)
+        let backButton = ClosureButton(title: "← All cases") { [weak self] in
             self?.selectedCaseID = nil
             self?.rebuildDetail()
-        })
+        }
+        column.addArrangedSubview(backButton)
+        column.setCustomSpacing(12, after: backButton)
+        addRow(makeTruncatingLabel(caseFile.senderDomain, size: 16, weight: .semibold), to: column)
+        addRow(makeWrappingLabel("Contact on file: \(caseFile.senderAddress) · opened \(dateColumn.string(from: caseFile.createdAt))"), to: column)
 
-        detailStack.addArrangedSubview(makeLabel(caseFile.senderDomain, size: 16, weight: .semibold))
-        detailStack.addArrangedSubview(makeLabel("Contact on file: \(caseFile.senderAddress) · opened \(dateColumn.string(from: caseFile.createdAt))", size: 12, color: .secondaryLabelColor))
         let spamLine = caseFile.spamSeenCount == 0
             ? "No spam logged since your first notice."
             : "\(caseFile.spamSeenCount) spam email\(caseFile.spamSeenCount == 1 ? "" : "s") logged since the first notice\(caseFile.lastSpamSeenAt.map { " — most recently \(dateColumn.string(from: $0))" } ?? "")."
-        let spamInfo = makeLabel(spamLine, size: 12, color: caseFile.spamSeenCount > 0 ? .systemOrange : .secondaryLabelColor)
-        spamInfo.lineBreakMode = .byWordWrapping
-        detailStack.addArrangedSubview(spamInfo)
+        addRow(makeWrappingLabel(spamLine, color: caseFile.spamSeenCount > 0 ? .systemOrange : .secondaryLabelColor), to: column)
 
-        let actions = NSStackView()
-        actions.orientation = .horizontal
-        actions.spacing = 8
-        actions.addArrangedSubview(ClosureButton(title: "Draft Follow-up Letter") { [weak self] in self?.app.draftFollowUp(for: caseFile) })
-        actions.addArrangedSubview(ClosureButton(title: "Copy CA AG Complaint") { [weak self] in self?.app.copyComplaint(for: caseFile, regulator: "California Attorney General") })
-        actions.addArrangedSubview(ClosureButton(title: "Copy FTC Complaint") { [weak self] in self?.app.copyComplaint(for: caseFile, regulator: "Federal Trade Commission") })
-        actions.addArrangedSubview(ClosureButton(title: "Export Markdown…") { [weak self] in self?.app.exportCaseMarkdown(caseFile) })
-        detailStack.addArrangedSubview(actions)
+        let primary = makeRow(spacing: buttonSpacing)
+        primary.addArrangedSubview(ClosureButton(title: "Draft Follow-up Letter") { [weak self] in self?.app.draftFollowUp(for: caseFile) })
+        primary.addArrangedSubview(ClosureButton(title: "Export Markdown…") { [weak self] in self?.app.exportCaseMarkdown(caseFile) })
+        primary.addArrangedSubview(hSpacer())
+        addRow(primary, to: column)
+        column.setCustomSpacing(14, after: primary)
 
-        let timelineTitle = makeLabel("Timeline", size: 13, weight: .semibold)
-        detailStack.addArrangedSubview(timelineTitle)
+        let complaints = makeRow(spacing: buttonSpacing)
+        complaints.addArrangedSubview(ClosureButton(title: "Copy CA AG Complaint") { [weak self] in self?.app.copyComplaint(for: caseFile, regulator: "California Attorney General") })
+        complaints.addArrangedSubview(ClosureButton(title: "Copy FTC Complaint") { [weak self] in self?.app.copyComplaint(for: caseFile, regulator: "Federal Trade Commission") })
+        complaints.addArrangedSubview(hSpacer())
+        addRow(complaints, to: column)
+
+        column.addArrangedSubview(makeLabel("Timeline", size: 13, weight: .semibold))
         let letters = caseFile.letters.sorted { $0.sentAt > $1.sentAt }
         if letters.isEmpty {
-            detailStack.addArrangedSubview(makeLabel("(no letters yet)", size: 12, color: .tertiaryLabelColor))
+            column.addArrangedSubview(makeLabel("(no letters yet)", size: 12, color: .tertiaryLabelColor))
         }
         for letter in letters {
-            let row = NSStackView()
-            row.orientation = .horizontal
-            row.spacing = 8
+            let row = makeRow(spacing: 8)
             row.alignment = .firstBaseline
-            row.addArrangedSubview(makeLabel(dateColumn.string(from: letter.sentAt), size: 12, color: .secondaryLabelColor))
-            row.addArrangedSubview(makeLabel(TemplateEngine.kindLabel(letter.kind), size: 12))
-            detailStack.addArrangedSubview(row)
+            let date = makeLabel(dateColumn.string(from: letter.sentAt), size: 12, color: .secondaryLabelColor)
+            date.translatesAutoresizingMaskIntoConstraints = false
+            date.widthAnchor.constraint(equalToConstant: 96).isActive = true
+            row.addArrangedSubview(date)
+            row.addArrangedSubview(makeLabel(TemplateEngine.kindLabel(letter.kind)))
+            column.addArrangedSubview(row)
         }
 
-        let notesTitle = makeLabel("Your notes", size: 13, weight: .semibold)
-        detailStack.addArrangedSubview(notesTitle)
+        column.addArrangedSubview(makeLabel("Your notes", size: 13, weight: .semibold))
         if notesEditor == nil || notesCaseID != caseFile.id {
             let (editorScroll, editor) = makeTextView(font: .systemFont(ofSize: 12), height: 70)
             editor.string = caseFile.notes
             notesEditor = editor
             notesCaseID = caseFile.id
-            detailStack.addArrangedSubview(editorScroll)
-            pinRow(editorScroll, inside: detailStack)
+            addRow(editorScroll, to: column)
         } else if let editor = notesEditor, let scroll = editor.enclosingScrollView {
-            detailStack.addArrangedSubview(scroll)
-            pinRow(scroll, inside: detailStack)
+            addRow(scroll, to: column)
         }
-        detailStack.addArrangedSubview(ClosureButton(title: "Save Notes") { [weak self] in
+        column.addArrangedSubview(ClosureButton(title: "Save Notes") { [weak self] in
             guard let self, let editor = self.notesEditor else { return }
             self.app.saveCaseNotes(caseFile, notes: editor.string)
         })
 
-        pinToBox(detailStack, box: detailBox)
+        detailCard.set(column)
     }
-
 }
 
 // MARK: - About pane
@@ -1017,7 +1107,6 @@ final class AboutPane: NSViewController {
         textView.isRichText = false
         textView.isVerticallyResizable = true
         textView.textContainer?.widthTracksTextView = true
-        textView.autoresizingMask = [.width]
         textView.textContainerInset = NSSize(width: 24, height: 20)
         textView.string = """
         How SpamReply works
@@ -1064,10 +1153,10 @@ final class AboutPane: NSViewController {
             scroll.trailingAnchor.constraint(equalTo: container.trailingAnchor),
             scroll.topAnchor.constraint(equalTo: container.topAnchor),
             scroll.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            // As with the card panes: the document scrolls, it is not squeezed.
             textView.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor),
             textView.trailingAnchor.constraint(equalTo: scroll.contentView.trailingAnchor),
             textView.topAnchor.constraint(equalTo: scroll.contentView.topAnchor),
-            textView.bottomAnchor.constraint(equalTo: scroll.contentView.bottomAnchor),
             textView.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
         ])
         view = container
@@ -1078,6 +1167,14 @@ final class AboutPane: NSViewController {
 
 @MainActor
 final class ProfilePanel: NSViewController {
+    /// The panel is laid out with required constraints, so its fitting size is
+    /// exact. With only a stack's soft constraints the fitting size was zero,
+    /// and a sheet created from this panel collapsed to nothing when shown.
+    static let width: CGFloat = 470
+    private static let inset: CGFloat = 20
+    private static let textWidth = width - 2 * inset
+    private static let introText = "CCPA requests identify the consumer by the address the business contacted, so your email address is the key field. Everything stays in ~/Library/Application Support/SpamReply — nothing is sent anywhere except your own letters."
+
     private let app: AppState
     var onClose: (() -> Void)?
     private let emailField = NSTextField()
@@ -1090,62 +1187,79 @@ final class ProfilePanel: NSViewController {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+    /// The sheet for this panel, sized to the panel's exact fitting size.
+    func makeWindow() -> NSWindow {
+        _ = view // lazy-load: builds the constraint-driven layout
+        let panel = view
+        let size = panel.fittingSize
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.titled], backing: .buffered, defer: false)
+        window.title = "Profile"
+        window.contentView = panel
+        return window
+    }
+
     override func loadView() {
-        let v = NSView(frame: NSRect(x: 0, y: 0, width: 470, height: 230))
-        let stack = NSStackView()
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 10
-        stack.edgeInsets = NSEdgeInsets(top: 18, left: 20, bottom: 18, right: 20)
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        v.addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: v.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: v.trailingAnchor),
-            stack.topAnchor.constraint(equalTo: v.topAnchor),
-            stack.bottomAnchor.constraint(equalTo: v.bottomAnchor),
-        ])
+        let content = NSView(frame: NSRect(x: 0, y: 0, width: Self.width, height: 100)) // height follows the constraints
+        let inset = Self.inset
 
-        stack.addArrangedSubview(makeLabel("Your identity in the letters", size: 15, weight: .semibold))
-
-        let intro = makeLabel("CCPA requests identify the consumer by the address the business contacted, so your email address is the key field. Everything stays in ~/Library/Application Support/SpamReply — nothing is sent anywhere except your own letters.", size: 12, color: .secondaryLabelColor)
-        intro.lineBreakMode = .byWordWrapping
-        stack.addArrangedSubview(intro)
-        stack.setCustomSpacing(14, after: intro)
+        let title = makeLabel("Your identity in the letters", size: 15, weight: .semibold)
+        let intro = makeWrappingLabel(Self.introText)
+        // A known wrap width makes the intro's height known before any layout.
+        intro.preferredMaxLayoutWidth = Self.textWidth
 
         emailField.placeholderString = "Your email address (required)"
         emailField.font = .systemFont(ofSize: 13)
         nameField.placeholderString = "Your name (optional)"
         nameField.font = .systemFont(ofSize: 13)
-        for field in [emailField, nameField] {
-            field.translatesAutoresizingMaskIntoConstraints = false
-            stack.addArrangedSubview(field)
-            field.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -40).isActive = true
-        }
 
-        let buttons = NSStackView()
-        buttons.orientation = .horizontal
-        buttons.spacing = 8
         let cancel = ClosureButton(title: "Cancel") { [weak self] in self?.onClose?() }
         cancel.keyEquivalent = "\u{1b}"
         let save = ClosureButton(title: "Save", small: false) { [weak self] in self?.save() }
         save.keyEquivalent = "\r"
+        let buttons = makeRow(spacing: buttonSpacing)
         buttons.addArrangedSubview(cancel)
-        buttons.addArrangedSubview(hSpacerIn(buttons))
+        buttons.addArrangedSubview(hSpacer())
         buttons.addArrangedSubview(save)
-        stack.addArrangedSubview(buttons)
-        stack.setCustomSpacing(14, after: nameField)
+
+        let elements = [title, intro, emailField, nameField, buttons]
+        for element in elements {
+            element.translatesAutoresizingMaskIntoConstraints = false
+            content.addSubview(element)
+        }
+        // Every element keeps its natural height, so the fitting size is exact.
+        for element in [title, intro, emailField, nameField, cancel, save] {
+            element.setContentCompressionResistancePriority(.required, for: .vertical)
+            element.setContentHuggingPriority(.required, for: .vertical)
+        }
+        emailField.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        nameField.setContentHuggingPriority(.defaultLow, for: .horizontal)
+
+        NSLayoutConstraint.activate([
+            // The width is part of the design; without it the fitting size
+            // follows the intro's natural wrap width instead.
+            content.widthAnchor.constraint(equalToConstant: Self.width),
+            title.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: inset),
+            title.topAnchor.constraint(equalTo: content.topAnchor, constant: inset),
+            intro.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: inset),
+            intro.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -inset),
+            intro.topAnchor.constraint(equalTo: title.bottomAnchor, constant: 10),
+            emailField.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: inset),
+            emailField.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -inset),
+            emailField.topAnchor.constraint(equalTo: intro.bottomAnchor, constant: 14),
+            nameField.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: inset),
+            nameField.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -inset),
+            nameField.topAnchor.constraint(equalTo: emailField.bottomAnchor, constant: 10),
+            buttons.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: inset),
+            buttons.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -inset),
+            buttons.topAnchor.constraint(equalTo: nameField.bottomAnchor, constant: 14),
+            // Extra room for the Save button's bezel below its alignment rect.
+            content.bottomAnchor.constraint(equalTo: buttons.bottomAnchor, constant: inset + 6),
+        ])
 
         emailField.stringValue = app.profile.email
         nameField.stringValue = app.profile.name
 
-        view = v
-    }
-
-    private func hSpacerIn(_ stack: NSStackView) -> NSView {
-        let v = NSView()
-        v.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        return v
+        view = content
     }
 
     private func save() {

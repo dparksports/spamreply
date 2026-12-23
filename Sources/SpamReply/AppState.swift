@@ -48,13 +48,19 @@ final class AppState {
 
     // MARK: - Engine
 
-    let store = Store()
-    let caseStore = CaseStore()
+    let store: Store
+    let caseStore: CaseStore
     let mailer: MailSending = MailBridge()
     let poster: OneClickPosting = OneClickUnsubscriber()
     private(set) var processor: QueueProcessor!
+    /// True while a built-in sample loads: samples must never touch the user's
+    /// real profile or case files.
+    private var isLoadingSample = false
 
-    init() {
+    /// `dataDirectory` lets the headless layout check run against a scratch store.
+    init(dataDirectory: URL? = nil) {
+        store = Store(directory: dataDirectory)
+        caseStore = CaseStore(directory: dataDirectory)
         processor = QueueProcessor(store: store, mailer: mailer, poster: poster, caseStore: caseStore)
     }
 
@@ -97,8 +103,10 @@ final class AppState {
     }
 
     func loadSample(_ sample: String, name: String) {
+        isLoadingSample = true
         rawInput = sample
         parseAndPlan()
+        isLoadingSample = false
         statusMessage = "Loaded \(name) sample."
         notify()
     }
@@ -137,7 +145,8 @@ final class AppState {
 
         // Auto-fill the consumer identifier from this message's recipient.
         var note: String?
-        if let suggestion = ProfileAutoFill.suggestedRecipient(parsed: p, current: profile.email) {
+        if !isLoadingSample,
+           let suggestion = ProfileAutoFill.suggestedRecipient(parsed: p, current: profile.email) {
             let hadPrevious = !profile.email.trimmingCharacters(in: .whitespaces).isEmpty
             profile.email = suggestion
             note = hadPrevious
@@ -162,7 +171,7 @@ final class AppState {
         }
 
         // Log the sighting (only counts against existing cases).
-        if let sender = p.fromAddress {
+        if !isLoadingSample, let sender = p.fromAddress {
             Task { @MainActor [weak self] in
                 await self?.caseStore.recordSpamSighting(senderAddress: sender)
                 await self?.refresh()

@@ -19,6 +19,11 @@ swift run SpamReplyTests
 echo "▶ Release build"
 swift build -c release
 
+echo "▶ Layout check"
+# Shows every pane in an off-screen window with long sample data and fails on
+# any overlap, clipping, or content spilling out of its card.
+.build/release/SpamReply --layout-test --render-dir=build/layout-check
+
 echo "▶ Bundle app"
 ./make-app.sh release
 

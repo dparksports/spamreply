@@ -19,6 +19,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Wire it up explicitly instead.
     static func main() {
         let nsApp = NSApplication.shared
+
+        // Headless layout regression check (run by ci.sh): no window, no Dock icon.
+        let arguments = CommandLine.arguments
+        if arguments.contains("--layout-test") {
+            nsApp.setActivationPolicy(.accessory)
+            let renderDir = arguments.first(where: { $0.hasPrefix("--render-dir=") })
+                .map { String($0.dropFirst("--render-dir=".count)) } ?? "/tmp/spamreply-layout"
+            let code = LayoutTest.run(renderingTo: URL(fileURLWithPath: renderDir, isDirectory: true))
+            exit(Int32(code))
+        }
+
         nsApp.setActivationPolicy(.regular)
         let delegate = AppDelegate()
         nsApp.delegate = delegate
@@ -157,8 +168,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func showProfileSheet() {
         let panel = ProfilePanel(app: app)
-        let sheet = NSWindow(contentViewController: panel)
-        sheet.title = "Profile"
+        // Sized from the panel's exact fitting size; a plain
+        // NSWindow(contentViewController:) re-fits to a zero size when shown.
+        let sheet = panel.makeWindow()
         panel.onClose = { [weak self, weak sheet] in
             guard let sheet, let self else { return }
             self.window.endSheet(sheet)

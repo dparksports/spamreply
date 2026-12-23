@@ -88,6 +88,15 @@ swift run SpamReplyTests
 
 Or run the binary directly: `swift run SpamReply`.
 
+Layout has its own check, because "the process stayed alive" says nothing about
+whether the window rendered correctly. It shows every pane in an off-screen
+window with deliberately long sample data and fails if anything overlaps, clips,
+or spills out of its card — and it renders each pane so you can look:
+
+```bash
+.build/release/SpamReply --layout-test --render-dir=build/layout-check   # ci.sh runs this too
+```
+
 Brand assets are generated with CoreGraphics, no image tools required:
 
 ```bash
@@ -96,8 +105,8 @@ swift run IconGen      # → Assets/icon_1024.png, Assets/AppIcon.icns, Assets/i
 
 ### Local CI & releases
 
-One script runs the whole pipeline — tests, release build, app bundle, and a
-distributable zip under `build/dist/`:
+One script runs the whole pipeline — tests, release build, layout check, app
+bundle, and a distributable zip under `build/dist/`:
 
 ```bash
 ./ci.sh            # version derived from the latest git tag
@@ -154,6 +163,7 @@ Sources/
     NetworkSafety.swift       one-click endpoint validation (SSRF guards)
     QueueProcessor.swift      supervised queue (enqueue + process due items)
   SpamReply/                — AppKit app shell (window, panes, menus, reminders)
+    LayoutTest.swift         off-screen layout check (SpamReply --layout-test)
   SpamReplyTests/           — self-contained harness (swift run SpamReplyTests)
   IconGen/                  — CoreGraphics generator for icons + infographic
 Assets/                     — generated brand assets (icon set, .icns, infographic)
