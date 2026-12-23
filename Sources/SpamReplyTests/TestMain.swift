@@ -36,6 +36,7 @@ struct TestMain {
         await runParserTests()
         await runRecipientExtractionTests()
         await runClassifierTests()
+        await runUserReportedSpamTests()
         await runMalwareHardeningTests()
         await runTemplateStoreQueueTests()
 

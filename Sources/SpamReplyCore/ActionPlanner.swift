@@ -79,6 +79,17 @@ public enum ActionPlanner {
 
         case .coldSpam:
             let letter = TemplateEngine.canSpamDemand(parsed: parsed, profile: profile)
+            var rationale = "No list-management headers — likely outside CCPA coverage. A firm removal demand (CAN-SPAM, with CCPA opt-out language as backup) is the honest tool."
+            // Freemail→freemail personal outreach: the provider's own spam
+            // filter is a co-equal lever, and replying to a personal mailbox
+            // carries more confirmation risk than list-managed senders.
+            if let fromDomain = Classifier.domain(of: parsed.fromAddress ?? ""),
+               Classifier.freemailDomains.contains(fromDomain),
+               let recipient = parsed.recipientCandidates.first,
+               let recipientDomain = Classifier.domain(of: recipient),
+               Classifier.freemailDomains.contains(recipientDomain) {
+                rationale += " Freemail-to-freemail outreach like this is also exactly what your provider's “Report spam” button is for — report it there too; it trains the same filter for everyone."
+            }
             let base = PlannedAction(
                 kind: .emailReply,
                 to: replyTarget(parsed),
@@ -94,7 +105,7 @@ public enum ActionPlanner {
                     secondary: [],
                     rationale: "Escalation: full deletion request under § 1798.105."
                 )],
-                rationale: "No list-management headers — likely outside CCPA coverage. A firm removal demand (CAN-SPAM, with CCPA opt-out language as backup) is the honest tool."
+                rationale: rationale
             )
             return escalatedIfNeeded(base, parsed: parsed, profile: profile, caseFile: caseFile)
         }

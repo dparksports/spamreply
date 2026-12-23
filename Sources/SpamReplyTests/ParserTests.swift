@@ -196,6 +196,55 @@ func runRecipientExtractionTests() async {
                "jamie@example.com", "suggests recipient when profile empty")
 }
 
+func runUserReportedSpamTests() async {
+    suite("User-reported spam")
+
+    // Gmail-to-gmail personal outreach spam (reported 2026-12-22): freemail
+    // sender, no List-Unsubscribe, quoted reply below a QP body. Must parse,
+    // classify as cold spam, draft the removal demand to the sender, and
+    // detect the recipient from Received-for + To:.
+    let raw = """
+    Delivered-To: dpark1@gmail.com
+    Received: by 2002:a05:6674:1381 with SMTP id qw1csp660216pxc; Tue, 22 Dec 2026 08:13:24 -0800 (PST)
+    Return-Path: <bohdanasofiayasnawij@gmail.com>
+    Received: from mail-sor-f65.google.com (mail-sor-f65.google.com. [209.85.220.65]) by mx.google.com with SMTPS id 5614622812f47 for <dpark1@gmail.com> (Google Transport Security); Tue, 22 Dec 2026 08:13:23 -0800 (PST)
+    MIME-Version: 1.0
+    From: Bohdana Sofia Yasna <bohdanasofiayasnawij@gmail.com>
+    Date: Tue, 22 Dec 2026 10:13:11 -0600
+    Message-ID: <CAN7NS_5y3u9rwyYCO3Zjr-gVLXKW_V3nOfb+aKYCiggXB7CWDQ@mail.gmail.com>
+    Subject: Re: A Question About Neighborhood Associations in Melbourne
+    To: dpark1@gmail.com
+    Content-Type: multipart/alternative; boundary="BND-1"
+
+    --BND-1
+    Content-Type: text/plain; charset="UTF-8"
+    Content-Transfer-Encoding: quoted-printable
+
+    Hi, I just wanted to follow up on one of my previous text messages, in
+    case it got buried in your inbox. Have a great day! =F0=9F=98=8A
+
+    --BND-1--
+    """
+    let parsed = EmailParser.parse(raw)
+    check(parsed != nil, "user spam parses")
+    checkEqual(parsed?.fromAddress ?? "", "bohdanasofiayasnawij@gmail.com", "sender extracted")
+    checkEqual(parsed?.recipientCandidates.first ?? "", "dpark1@gmail.com", "recipient extracted (Received-for + To)")
+    check(parsed!.textBody.contains("follow up on one of my previous text messages"), "QP body decoded")
+    check(parsed!.textBody.contains("😊"), "QP emoji decoded")
+
+    let profile = Profile(email: "dpark1@gmail.com", name: "David")
+    let assessment = Classifier.assess(parsed!)
+    checkEqual(assessment.category, EmailCategory.coldSpam, "freemail outreach → cold spam")
+    check(assessment.reasons.contains { $0.contains("free mailbox") }, "freemail signal fired")
+
+    let plan = ActionPlanner.plan(parsed: parsed!, assessment: assessment, profile: profile)
+    checkEqual(plan.kind, ActionKind.emailReply, "removal demand drafted")
+    checkEqual(plan.to, "bohdanasofiayasnawij@gmail.com", "letter addressed to the sender")
+    check(plan.body.contains("CAN-SPAM"), "CAN-SPAM demand present")
+    check(plan.body.contains("<dpark1@gmail.com>"), "user identifier in letter")
+    check(plan.rationale.contains("Report spam"), "freemail-to-freemail lever surfaced")
+}
+
 func runMalwareHardeningTests() async {
     suite("Malware hardening")
 

@@ -191,12 +191,15 @@ class StackPane: NSViewController {
 // MARK: - Draft pane
 
 @MainActor
-final class DraftPane: StackPane, RefreshablePane {
+final class DraftPane: StackPane, RefreshablePane, NSTextViewDelegate {
     private let app: AppState
     var onShowProfile: (() -> Void)?
 
     private var inputScroll: DropScrollView!
     private var inputText: NSTextView!
+    private var analyzeButton: NSButton!
+    private var clearButton: NSButton!
+    private var hintLabel: NSTextField!
     private var assessmentBox: NSBox!
     private var planBox: NSBox!
 
@@ -244,7 +247,9 @@ final class DraftPane: StackPane, RefreshablePane {
         let header = NSStackView()
         header.orientation = .horizontal
         header.spacing = 8
-        header.addArrangedSubview(makeLabel("Full headers, an .eml file, or just the rendered text.", size: 12, color: .secondaryLabelColor))
+        hintLabel = makeLabel("Full headers, an .eml file, or just the rendered text — paste with ⌘V, the button, or drop a file.", size: 12, color: .secondaryLabelColor)
+        hintLabel.lineBreakMode = .byWordWrapping
+        header.addArrangedSubview(hintLabel)
         header.addArrangedSubview(hSpacer())
         header.addArrangedSubview(ClosureButton(title: "Profile…") { [weak self] in self?.onShowProfile?() })
         inner.addArrangedSubview(header)
@@ -253,6 +258,7 @@ final class DraftPane: StackPane, RefreshablePane {
         let (scroll, tv) = makeTextView(font: .monospacedSystemFont(ofSize: 12, weight: .regular), height: 150)
         inputScroll = scroll
         inputText = tv
+        inputText.delegate = self
         inputScroll.onDropText = { [weak self] text in
             self?.app.setInput(text)
         }
@@ -267,13 +273,37 @@ final class DraftPane: StackPane, RefreshablePane {
         row.addArrangedSubview(ClosureButton(title: "Sample: Phishing") { [weak self] in self?.app.loadSample(Samples.phishing, name: "phishing") })
         row.addArrangedSubview(ClosureButton(title: "Sample: Cold Spam") { [weak self] in self?.app.loadSample(Samples.coldSpam, name: "cold spam") })
         row.addArrangedSubview(hSpacer())
-        row.addArrangedSubview(ClosureButton(title: "Analyze", small: false) { [weak self] in self?.analyze() })
-        row.addArrangedSubview(ClosureButton(title: "Clear") { [weak self] in self?.app.clearAll() })
+        analyzeButton = ClosureButton(title: "Analyze", small: false) { [weak self] in self?.analyze() }
+        clearButton = ClosureButton(title: "Clear") { [weak self] in self?.app.clearAll() }
+        row.addArrangedSubview(analyzeButton)
+        row.addArrangedSubview(clearButton)
         inner.addArrangedSubview(row)
         pinRow(row, inside: inner)
 
         box.contentView = inner
         addFullWidth(box)
+    }
+
+    /// NSTextViewDelegate: the editor is a live source of truth. A paste-sized
+    /// insertion auto-analyzes; small edits just light up the buttons.
+    nonisolated func textDidChange(_ notification: Notification) {
+        guard let textView = notification.object as? NSTextView else { return }
+        Task { @MainActor [weak self] in
+            self?.inputTextChanged(to: textView.string)
+        }
+    }
+
+    private func inputTextChanged(to text: String) {
+        let previous = app.rawInput
+        app.rawInput = text
+        let delta = text.count - previous.count
+        let becameEmpty = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        analyzeButton.isHidden = becameEmpty
+        clearButton.isHidden = becameEmpty
+        hintLabel.isHidden = !becameEmpty
+        if !becameEmpty && delta >= 20 {
+            app.parseAndPlan()
+        }
     }
 
     private func analyze() {
@@ -518,6 +548,10 @@ final class DraftPane: StackPane, RefreshablePane {
         if inputText.string != app.rawInput {
             inputText.string = app.rawInput
         }
+        let hasInput = !inputText.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        analyzeButton.isHidden = !hasInput
+        clearButton.isHidden = !hasInput
+        hintLabel.isHidden = hasInput
 
         rebuildAssessment()
         planBox.isHidden = app.plan == nil
