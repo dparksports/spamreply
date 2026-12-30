@@ -198,3 +198,9 @@ capability, only compose + send via the macOS Automation grant. The malware post
 
 [Apache License 2.0](LICENSE) — © 2026 Dan Park. Brand assets in `Assets/` are part of
 the project and carry the same license.
+
+---
+
+Copyright © 2026 Dan Park.
+Released under the [Apache License 2.0](LICENSE).
+Made with ❤️ in California.
